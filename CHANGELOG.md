@@ -1,5 +1,157 @@
 # Changelog
 
+## v3.2.4 - 2026-11-29
+
+### Fixes
+
+- **System update modal shows the up-to-date status on Docker deployments instead of a warning badge.** In container environments, the backend attaches an informational Docker upgrade notice to `warning`, which previously took precedence over the up-to-date check and displayed a yellow warning pill even when the running version matched the latest release. The modal now reserves the warning badge for actual update-source failures (when release metadata is unavailable), displays the green up-to-date status when the latest release matches, and keeps the Docker upgrade notice in the left-rail callout.
+
+- **API Keys window cost pills keep standard two-decimal USD formatting and browser regression tests cover the redesigned drawer.** Window cost pills now format amounts of $1 and above with two decimal places (matching the main quota display), and the standalone API Keys browser test harness wraps `APIKeys` with `VisibleChannelsProvider` and verifies in-flight permission saves across the new Portal Access tab.
+
+## v3.2.3 - 2026-11-29
+
+### Features
+
+- **System update modal displays release notes and version metadata.** Selecting the version indicator in the sidebar opens a dedicated modal showing the latest release notes, published timestamp, release link, current and target version details, and one-click update controls.
+
+- **Dashboard, Usage analytics, Operations overview, Settings, and API Keys pages adopt the redesigned Studio UI.** Dashboard and Usage add enriched chart telemetry (`first_token_ms`, `user_billed`, `account_billed`, and per-model token/error breakdowns on PostgreSQL and SQLite), an insights deck, a custom calendar date-range picker, and refined log metrics and timing badges. Operations surfaces health sparklines, runtime guards telemetry, and infrastructure status decks. Settings introduces a sticky top command dock, quick search, and Studio cards. API Keys introduces top-level Keys, Token Usage, and Auth & Portals tabs, visible-channel filtering, de-noised policy and window-cost badges, a right-hand edit drawer, and a Token Usage summary strip with share bars.
+
+### Fixes
+
+- **Antigravity quota-exhausted 429 responses now fail over immediately to another eligible account.** When Cloud Code returns HTTP 429 with `ErrorInfo.reason=QUOTA_EXHAUSTED`, the gateway passes the response straight to account selection instead of retrying other endpoints on the same credential, allowing the scheduler to apply the original reset hint and switch accounts within the configured retry budget.
+
+- **Cross-protocol streaming preserves parallel tool calls, truncated arguments, and cumulative token usage.** Grok and OpenCode serving `/v1/responses` over Chat upstreams reconstruct parallel tool calls by index or ID, emit `response.incomplete` with `reason: max_output_tokens` when upstream stops with `finish_reason=length`, and retain truncated tool arguments across Responses, Chat Completions, and Anthropic Messages streams. Messages and Antigravity Gemini streams translated to Responses keep previously reported cumulative usage fields when later frames omit them or carry empty usage objects, preserving reasoning tokens as output details.
+
+- **Sidebar, topbar, channel switcher, and mode menu alignment fixed (#936, reported by @MagnetOscar).** Centered the collapsed sidebar logo and search button on the navigation icon axis, restored compact width for the Accounts page channel switcher, balanced padding and checkmark spacing inside the Pool/Personal mode menu, and vertically centered narrow-screen topbar controls.
+
+## v3.2.2 - 2026-11-28
+
+### Features
+
+- **New OpenCode upstream channel for OpenCode Go subscriptions and OpenCode Zen pay-as-you-go keys (#921, requested by @Todd-Liang).** One account pool serves `/v1/chat/completions`, `/v1/responses`, `/v1/messages` and `/v1/models`. Per-model protocol rules pick the native endpoint or convert between protocols. Go accounts sync rolling, weekly and monthly quota snapshots every 5 to 15 minutes. Accounts can be imported from plain text, JSON or Sub2API `opencode_go` exports, deduplicated by key fingerprint, and exported back. Test connections, quality tests, intelligence checks, groups and proxies use the shared account tools. `OPENCODE_USER_AGENT_VERSION` overrides the default `opencode/1.19.6` User-Agent. The channel has not yet been tested against real OpenCode accounts.
+
+- **Claude OAuth accounts can stay authorized while lazy mode is on (#934, requested by @AceCandy).** The new `claude_oauth_keepalive_enabled` setting is off by default. When enabled, accounts with a valid refresh token renew their access token 30 minutes before expiry on the background inspection interval, without running usage, generation or recovery probes. API key, setup token, disabled and permanently revoked accounts are skipped, and 5-hour and 7-day quota cooldowns are kept. Background refresh and request-time refresh share the cross-instance refresh lease, so a refresh token is not consumed twice. Rotated tokens are saved with retries even if the caller disconnects. `invalid_grant` is treated as permanent; network errors, 429 and 5xx back off and honor `Retry-After`. Account details show the last renewal, renewal warnings and the next retry. Background quiet hours take precedence over keepalive.
+
+- **Self-service account cards show subscription renewal and quota details (#935, @Blaskyy).** Cards and details on the public usage page show subscription status and renewal date, 5-hour, 7-day and Spark windows with sampling and reset times, sanitized rate-limit reasons, recovery times and credit usage. Unavailable values are no longer shown as zero. The reset-credit badge opens the account details, and redeeming a reset still requires a separate confirmation. Reauthorization is disabled when it is unavailable.
+
+- **The admin interface adopts a new default Studio theme and refreshed pages.** Status badges, cards, tables and dialogs use the new styling, and a command palette is available for navigation. The OpenCode, Image Studio, Proxies and Model Pricing pages have been redesigned, and the login page and logo have been updated. Saved color themes are kept; only browsers without a saved theme switch to Studio.
+
+- **The Model Pricing page always lists the built-in Claude models.** As with Codex, Grok, Antigravity and OpenCode, Claude models appear even when no Claude account is configured. Native `claude-*` models remain grouped under the Claude channel when an Antigravity account also declares them.
+
+### Fixes
+
+- **Loading the login page no longer locks out administrators.** Login throttling previously counted every keyless request as a failed attempt, so reloading the dashboard five times locked the IP for 10 minutes before a password was entered. Requests without a key now return 401 without being counted; wrong keys are still throttled. The login page shows the lockout and the remaining minutes instead of reporting an invalid secret.
+
+- **Codex accounts rejected with 401 return to service only after a verified probe (#932, @saiveen1).** Restarts and token refreshes previously cleared the authorization cooldown even though the upstream had not accepted the credential again. The cooldown now persists until the current probe succeeds with the same credential that was rejected. A newer 401, a rotated credential or an unrelated success cannot release it. Paused accounts stay paused, and cooldown extensions are preserved.
+
+- **Folder imports keep OAuth identity conflict protection across batches (#933, @saiveen1).** Large JSON imports are split into batches of up to 100 files and 150 MiB, and all batches are validated before any account is saved. When the same identity appears with different credentials in different batches, the whole group is skipped instead of creating or overwriting an account. Cancelling before commit saves no accounts or proxies. Imports above 100 batches are rejected, and a failed JSON import stops before TXT files are imported.
+
+- **Requests with invalid input images are not retried (#930, @saiveen1).** When the upstream reports that the input image data is invalid, the gateway returns the error immediately, even if 400 retries or catch-all retries are enabled. The images endpoint returns this error as HTTP 400. Other errors keep the configured retry policy.
+
+- **Custom builds no longer show official release update alerts (#931, @saiveen1).** Builds such as `custom.abcdef1` cannot be ordered against releases, so they no longer show an update indicator or report themselves as up to date. The version menu identifies custom builds, and an official frontend connected to a custom backend uses the backend's identity.
+
+- **Saving account settings no longer resubmits unchanged groups (#929, @saiveen1).** Editing only labels or other fields sent the existing `group_ids`, which the server treats as a manual change and which could cancel automatic group recovery. Groups are sent only when membership changes; reordering is ignored, and clearing all groups still saves.
+
+- **Pool forecasts include Codex Business accounts (#928, @saiveen1).** Accounts on `business`, `self_serve_business_usage_based` and `self_serve_business_prolite` with a 5-hour usage snapshot now count toward the 5-hour forecast, and 100% usage is shown as exhausted.
+
+## v3.2.1 - 2026-11-27
+
+### Features
+
+- **Codex OAuth requests forward the client's `x-codex-exclude` header (#922, requested by @mice33).** HTTP requests and WebSocket handshakes pass the client's value to the upstream unchanged and omit the header when the client omits it. Upstream WebSocket reuse includes the value in the connection identity, so changing the setting within a session switches to a matching connection.
+
+- **Administrators can reset an API key's weekly quota without raising its 30-day limit (#917, @ghchdll).** The new key-list action clears the current 7-day usage and exempts the covered costs from the rolling 30-day spending limit. Exemptions expire with the original records, the configured limits remain unchanged, and billing history is preserved. Retries are idempotent, and PostgreSQL and SQLite both store per-record snapshots.
+
+- **Request recording can exclude selected API keys (#919, @BobChuang).** Administrators can search for and select keys next to the retention setting. Excluded keys skip recording and their existing records are hidden from the list and replays. Clearing the exclusion resumes recording for new requests.
+
+- **The public usage page shows full account cards and supports self-service reauthorization (#925, @Blaskyy).** Cards reuse the admin account display, with request counts and costs limited to the current key. Besides using reset credits, key holders can reauthorize an existing visible account through a single-use session that expires after five minutes and is bound to the key, account, upstream user and workspace. The page cannot add or rebind accounts.
+
+### Fixes
+
+- **WorkBuddy conversations replay as complete multi-turn tasks (#918, @BobChuang).** Chat Completions requests from the same key are linked through request history, recorded replies and tool results. Context compaction and automatic continuations stay within the original user turn. Tool-only, interrupted and final responses are labeled separately, and active tasks refresh automatically.
+
+- **Request replays display `agent-message` blocks from sub-agents (#926, @TsinHzl).** Tags emitted by multi-agent clients are rendered as labeled quotes instead of being dropped. Tags inside code fences remain unchanged, and unclosed tags in truncated previews extend to the end of the text.
+
+- **Official OpenAI pricing sync parses retired-model rows (#920, @mianfeikejiwl).** The pricing page now wraps some model names in `{"label": ...}` objects, which caused the entire sync to fail. The parser accepts both formats and skips rows without a usable model name.
+
+- **Single-account CPA JSON exports are top-level objects (#923, reported by @MagnetOscar, #924, @koeria).** CPA rejects auth files whose top level is an array. Exporting one account from the account page or recycle bin now writes the object itself, while multi-account exports remain arrays.
+
+- **The Codex Team plan filter includes Team 5x accounts (#927, @saiveen1).** Accounts on `self_serve_business_prolite` appear when filtering by Team. Filtering by the original plan name still works, and other channels keep their existing matching.
+
+- **Updated `gorilla/websocket` to address GO-2026-6278 (#920, @mianfeikejiwl).** The previous version used a weak random number generator for WebSocket masking keys. `govulncheck` reports no vulnerabilities.
+
+## v3.2.0 - 2026-11-23
+
+> **Security upgrade notice.** [Issue #916](https://github.com/james-6-23/codex2api/issues/916), reported by @azure9, identified backdoored releases tagged `v3.1.10`, `v3.1.11` and `v3.1.12`. Upgrade to `v3.2.0` from the official release. If you ran an affected version, isolate the deployment, preserve logs, redeploy from a trusted environment and rotate credentials accessible to the old instance. The seven commits identified in the report are outside the history of this release.
+
+### Features
+
+- **Administrators can review recorded requests and replay tasks by conversation (#914, @BobChuang).** The admin view shows user input, images, model replies, tool calls and results, and captured Skill content. Full request recording is opt-in and defaults to 30 days of retention when enabled. Clients can submit task outcomes, and operators can separately configure Langfuse to receive trace metadata.
+
+### Fixes
+
+- **Dropdowns scroll reliably on touchscreens (#915, @mianfeikejiwl).** Swiping through options in dialogs keeps the list open until the user taps a choice. The invite account list keeps its scroll position when the highlighted row rerenders, and the auto-refresh menu scrolls on small screens.
+
+## v3.1.9 - 2026-11-22
+
+### Features
+
+- **Antigravity exposes reasoning tiers for Gemini 4 Neon, Carbon and Hydrogen (#902, @wangbingnan136).** The model list and Codex manifest group tiers under each family's name. Requests select the matching upstream model and send its thinking level. All three default to `high` when available, and Neon and Hydrogen also support `xhigh`.
+
+- **Antigravity accounts support per-account scheduling and per-family quota pauses (#912, @wangbingnan136).** Administrators can configure concurrency, priority, request-count limits and allowed API keys in the account editor. Reaching a 5-hour or weekly threshold pauses the affected model family until its trusted reset. The account list shows live concurrency, request counts and cooldowns.
+
+- **Administrators can schedule daily quiet hours for background inspections (#909, @Alexander4731).** Up to 32 periods in UTC+8 can span midnight or overlap. Saving a schedule takes effect immediately for automatic refreshes, probes and scheduled connection tests. Manual actions and model requests remain available.
+
+- **Codex account headers can follow the synchronized CLI version (#908, @Alexander4731).** Official Codex accounts can use `{{codex_cli_version}}` in custom `User-Agent` and `Version` headers. HTTP requests, maintenance requests and new WebSocket handshakes expand the template at send time.
+
+- **Isolated Codex IDs can preserve the source UUIDv7 creation time (#911, @Alexander4731).** An optional, fixed `CODEX_IDENTITY_V2_FROM_UNIX_MS` cutoff applies to single-machine multi-window identities and explicit session-derived cache IDs. Older IDs and opaque inputs keep their existing mappings. See the [activation and rollback instructions](docs/codex-identity-time.md).
+
+### Fixes
+
+- **Renaming an API key keeps its usage in one row (#903, @Blaskyy).** Usage statistics and token rankings group records by key ID and display the current name. Deleted keys use their latest available log label, and historical records without an ID retain their snapshot labels.
+
+- **Codex Responses preserves the requested reasoning-summary delivery mode (#905, reported by @mice33, #906, @koeria).** Request preparation forwards a nonempty `stream_options.reasoning_summary_delivery`, including `sequential_cutoff`. Strict compatibility accepts the string field and rejects unsupported sibling options and non-string values.
+
+- **The Codex Desktop identity preview shows the correct target platform (#907, @Alexander4731).** The preview reads the operating system and architecture from the User-Agent's platform segment. Regression tests cover Windows x64 and macOS arm64 and check the displayed CLI version source.
+
+- **Codex Responses country-field behavior is documented and covered by regression tests (#904, requested by @mice33).** Tests cover an omitted `request_country`, explicit `null` and a country code over HTTP and across successive WebSocket frames. The configuration guide shows how to supply a default for requests that omit the field.
+
+## v3.1.8 - 2026-11-20
+
+### Fixes
+
+- **Account usage totals follow each account's official quota resets (#798, reported by @orangestar0829, #896, @koeria).** The account list and detail page now count requests, tokens and costs from the start of the current quota window, including monthly windows where applicable. When a reset time is unavailable, that window still uses the rolling 5-hour or 7-day total.
+
+- **Automatic quota pauses show the window and reset time that triggered them (#897, reported by @MagnetOscar, #898, @koeria).** The account page uses the scheduler's effective threshold, including thresholds inherited from a group or global settings. When both thresholds are reached, the page shows the 7-day reset. Live updates clear the pause indicator after recovery.
+
+- **Codex preserve mode keeps recognized client User-Agents on HTTP and WebSocket requests (#899, reported by @mice33, #900, @koeria).** Device-profile stabilization could replace a Windows Codex Desktop identity with the default macOS CLI profile. Preserve mode now forwards a recognized official User-Agent with a parseable version. Explicit User-Agent overrides retain precedence.
+
+- **Account mode names are fully visible in the management menu (#901, reported by @MagnetOscar).** Pool Mode and Personal Mode have distinct icons and room for the selection checkmark. The trigger stays compact, and the header controls wrap on narrow screens.
+
+## v3.1.7 - 2026-11-18
+
+### Features
+
+- **Kiro accounts can serve Messages, Responses and Chat Completions over HTTP (#840, #884, #886, #888, #893, @wangbingnan136).** Administrators can sign in or import credentials, manage accounts and groups, and sync credits and model catalogs. The gateway recognizes Max and Student plans, refreshes the Student catalog with the current IDE version, and pauses accounts with exhausted credits until the upstream allowance recovers. The protocol adapter is based on `kiro.rs`.
+
+- **The built-in Codex catalog includes GPT-6.2 Astra and Sol (#895, @mianfeikejiwl).** Adds model metadata and pricing for cached tokens, long contexts and Ultrafast requests. Historical usage uses each record's timestamp to select the applicable Ultrafast multiplier. The built-in Codex CLI version and default minimum are now `0.170.0`.
+
+- **Codex accounts can bind a timezone before their first request (#890, requested by @skybbk1001).** Token entry, OAuth, Session JSON, Agent Identity and batch imports accept an optional IANA timezone. The first database record and runtime account use the selected value. Reimports and reauthorization preserve an existing account's binding.
+
+- **Codex official-format request compatibility is configurable (#891, @Alexander4731).** Optional settings control per-account installation IDs, generated attestation and preservation of message IDs and metadata on qualifying Responses requests. The settings apply to HTTP and WebSocket requests and are disabled by default.
+
+- **API Key holders have a dedicated account-usage tab (#879, @Blaskyy).** The portal separates account usage from the key's own quota and uses the same plan badges and usage bars as the admin page. Per-key permissions save across edit tabs. Reset requests retain authorization, idempotency, workspace leases and cooldowns. The manual uncertain-reset clearing endpoint and response field have been removed.
+
+### Fixes
+
+- **Chat Completions preserves the developer role in Codex Responses (#889, reported by @mice33, #892, @koeria).** Developer messages previously became user messages during translation. Both plain-text and multipart messages retain their role, content and position.
+
+- **Image usage statistics show the model reported by the upstream (#882, reported by @MagnetOscar, #887, @koeria).** Streaming and non-streaming requests record the upstream model alongside the requested model. When there is no local mapping, a reported image model can supply the effective model used for aggregation.
+
+- **Antigravity handles OpenMausBot and OpenCode client text more consistently (#883, #885, @frank8ai).** Normalization recognizes additional client preambles and OpenMausBot notices across message and tool content. Regression coverage includes Markdown code spans and fenced blocks.
+
+- **Frontend builds guard against the picomatch ReDoS advisory (GHSA-fc5q-39xc-vjpf).** A checksum-verified patch protects the pinned build dependency when it compiles repeated wildcard patterns. Tailwind's build tools are development dependencies, and production dependency audits no longer need an exception for this advisory.
+
 ## v3.1.6 - 2026-11-14
 
 ### Features

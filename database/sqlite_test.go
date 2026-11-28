@@ -37,8 +37,8 @@ func TestChartAggregationUsesEpochBucketsForDailyRange(t *testing.T) {
 	start := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
 	for _, at := range []time.Time{start.Add(time.Hour), start.Add(23 * time.Hour), start.Add(25 * time.Hour)} {
 		if _, err := db.conn.ExecContext(ctx, `
-			INSERT INTO usage_logs (endpoint, model, effective_model, status_code, duration_ms, total_tokens, created_at)
-			VALUES ('/v1/responses', 'gpt-5.4', 'gpt-5.4', 200, 100, 10, $1)
+			INSERT INTO usage_logs (endpoint, model, effective_model, status_code, duration_ms, first_token_ms, input_tokens, output_tokens, total_tokens, user_billed, account_billed, created_at)
+			VALUES ('/v1/responses', 'gpt-5.4', 'gpt-5.4', 200, 100, 40, 6, 4, 10, 0.25, 0.15, $1)
 		`, sqliteTimeParam(at)); err != nil {
 			t.Fatalf("insert usage log: %v", err)
 		}
@@ -51,8 +51,11 @@ func TestChartAggregationUsesEpochBucketsForDailyRange(t *testing.T) {
 	if len(result.Timeline) != 2 || result.Timeline[0].Requests != 2 || result.Timeline[1].Requests != 1 {
 		t.Fatalf("timeline = %+v, want two daily buckets with 2/1 requests", result.Timeline)
 	}
-	if len(result.Models) != 1 || result.Models[0].Requests != 3 {
-		t.Fatalf("models = %+v, want one model with 3 requests", result.Models)
+	if result.Timeline[0].AvgFirstTokenMs != 40 || result.Timeline[0].UserBilled != 0.5 || result.Timeline[0].AccountBilled != 0.3 {
+		t.Fatalf("timeline[0] enriched metrics = %+v", result.Timeline[0])
+	}
+	if len(result.Models) != 1 || result.Models[0].Requests != 3 || result.Models[0].Tokens != 30 || result.Models[0].AvgFirstTokenMs != 40 {
+		t.Fatalf("models = %+v, want one model with 3 requests, 30 tokens, 40ms ttft", result.Models)
 	}
 }
 
@@ -77,8 +80,8 @@ func TestSQLitePromptFilterColumnDefaultsRemainUpgradeCompatible(t *testing.T) {
 	if strings.TrimSpace(settings.PromptFilterAdvancedConfig) != "{}" {
 		t.Fatalf("compatibility advanced config = %q, want {}", settings.PromptFilterAdvancedConfig)
 	}
-	if settings.CodexMinCLIVersion != "0.160.0" {
-		t.Fatalf("fresh SQLite minimum Codex CLI version = %q, want 0.160.0", settings.CodexMinCLIVersion)
+	if settings.CodexMinCLIVersion != "0.170.0" {
+		t.Fatalf("fresh SQLite minimum Codex CLI version = %q, want 0.170.0", settings.CodexMinCLIVersion)
 	}
 	if settings.SessionSlotBufferEnabled || settings.SessionSlotBufferSeconds != 10 {
 		t.Fatalf("session slot buffer defaults = enabled:%t seconds:%d, want false/10", settings.SessionSlotBufferEnabled, settings.SessionSlotBufferSeconds)
@@ -3533,6 +3536,54 @@ func TestGetAccountsBilledSinceUsesPerAccountWindows(t *testing.T) {
 	}
 }
 
+func TestGetAccountUsageSinceWindowsUsesPerAccountStarts(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "codex2api.db")
+	db, err := New("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("New(sqlite) 返回错误: %v", err)
+	}
+	defer db.Close()
+
+	ctx := context.Background()
+	now := time.Date(2026, 6, 2, 12, 0, 0, 0, time.UTC)
+	insertUsage := func(accountID int64, tokens int, billed float64, createdAt time.Time) {
+		t.Helper()
+		if _, err := db.conn.ExecContext(ctx, `
+			INSERT INTO usage_logs (account_id, status_code, total_tokens, account_billed, user_billed, created_at)
+			VALUES ($1, 200, $2, $3, $3, $4)
+		`, accountID, tokens, billed, sqliteTimeParam(createdAt)); err != nil {
+			t.Fatalf("insert usage log: %v", err)
+		}
+	}
+
+	insertUsage(1, 10, 1.25, now.Add(-4*time.Hour))
+	insertUsage(1, 20, 2.50, now.Add(-30*time.Minute))
+	insertUsage(1, 99, 9.99, now.Add(-30*time.Minute)) // 499 excluded below
+	if _, err := db.conn.ExecContext(ctx, `UPDATE usage_logs SET status_code = 499 WHERE total_tokens = 99`); err != nil {
+		t.Fatalf("mark cancelled log: %v", err)
+	}
+	insertUsage(2, 40, 4.00, now.AddDate(0, 0, -20))
+	insertUsage(2, 80, 8.00, now.AddDate(0, 0, -40))
+
+	got, err := db.GetAccountUsageSinceWindows(ctx, map[int64]time.Time{
+		1: now.Add(-1 * time.Hour),
+		2: now.AddDate(0, 0, -30),
+		3: now.Add(-1 * time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("GetAccountUsageSinceWindows: %v", err)
+	}
+	if got[1] == nil || got[1].Requests != 1 || got[1].Tokens != 20 || got[1].AccountBilled != 2.50 {
+		t.Fatalf("account 1 usage = %+v, want 1 request / 20 tokens / 2.50 billed (4h-old log excluded)", got[1])
+	}
+	if got[2] == nil || got[2].Requests != 1 || got[2].Tokens != 40 || got[2].AccountBilled != 4.00 {
+		t.Fatalf("account 2 usage = %+v, want 20-day-old log only", got[2])
+	}
+	if _, ok := got[3]; ok {
+		t.Fatalf("account 3 usage = %+v, want omitted (no logs)", got[3])
+	}
+}
+
 func TestGetAccountUsageWindowsAggregatesBothRangesInOnePass(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "codex2api.db")
 	db, err := New("sqlite", dbPath)
@@ -3945,6 +3996,7 @@ func TestFlushLogsRetriesQuotaOnlyBatchWithoutDoubleCharge(t *testing.T) {
 		t.Fatalf("rename api_keys 返回错误: %v", err)
 	}
 	if err := db.InsertUsageLog(ctx, &UsageLogInput{
+		AccountID:   1,
 		APIKeyID:    apiKeyID,
 		Endpoint:    "/v1/responses",
 		Model:       "gpt-5.4",
@@ -3979,6 +4031,11 @@ func TestFlushLogsRetriesQuotaOnlyBatchWithoutDoubleCharge(t *testing.T) {
 	}
 	if math.Abs(quotaUsed-want) > 1e-12 || math.Abs(totalUsed-want) > 1e-12 {
 		t.Fatalf("API Key usage = quota %.12f total %.12f, want exactly one charge %.12f", quotaUsed, totalUsed, want)
+	}
+
+	usage, err := db.GetAPIKeyAccountWindowUsage(ctx, apiKeyID, 5*time.Hour)
+	if err != nil || usage[1].Requests != 1 || math.Abs(usage[1].UserBilled-want) > 1e-12 {
+		t.Fatalf("scope usage after retry = %+v, err = %v; want exactly one charge", usage, err)
 	}
 
 	var count int

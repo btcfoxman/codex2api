@@ -13,7 +13,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.operation == 'inspect'
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    environment: SSH-JP
+    environment: SSH-NEW
     steps:
     - uses: actions/checkout@v5
     - name: Encode the reviewed deployment program
@@ -88,7 +88,7 @@ jobs:
       env:
         VITE_APP_VERSION: ${{ github.head_ref || github.ref_name }}
       run: npm run build
-    if: github.event_name == 'push' || inputs.operation == 'deploy'
+    if: github.event_name == 'push' || inputs.operation == 'deploy' || inputs.operation == 'build'
   verify-golangci-lint:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -106,7 +106,7 @@ jobs:
       with:
         version: v2.9
         args: --enable-only=govet --timeout=10m ./...
-    if: github.event_name == 'push' || inputs.operation == 'deploy'
+    if: github.event_name == 'push' || inputs.operation == 'deploy' || inputs.operation == 'build'
   verify-test:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -131,7 +131,7 @@ jobs:
         go build -o /tmp/codex2api-check .
 
         '
-    if: github.event_name == 'push' || inputs.operation == 'deploy'
+    if: github.event_name == 'push' || inputs.operation == 'deploy' || inputs.operation == 'build'
   verify-postgres-compatibility:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -155,7 +155,7 @@ jobs:
       env:
         CODEX2API_TEST_POSTGRES_DSN: postgres://codex2api_test:test-only@localhost:5432/codex2api_test?sslmode=disable
       run: go test -race -count=1 ./database -run '^(TestPostgresTraceAndCapabilities|TestIntelligenceCheckPostgres|TestPendingAccountTransaction|TestKeyUsageAccountPermissionsPostgres)$'
-    if: github.event_name == 'push' || inputs.operation == 'deploy'
+    if: github.event_name == 'push' || inputs.operation == 'deploy' || inputs.operation == 'build'
   verify-upgrade-compatibility:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -182,7 +182,7 @@ jobs:
         '
     - name: Upgrade a synthetic previous SQLite database twice
       run: python3 .github/scripts/test_upgrade_migration.py --old-binary /tmp/codex-old --new-binary /tmp/codex-new
-    if: github.event_name == 'push' || inputs.operation == 'deploy'
+    if: github.event_name == 'push' || inputs.operation == 'deploy' || inputs.operation == 'build'
   verify-test-race:
     name: test-race (${{ matrix.name }})
     runs-on: ubuntu-latest
@@ -216,7 +216,7 @@ jobs:
         go test -race -count=1 -timeout 12m $args
 
         '
-    if: github.event_name == 'push' || inputs.operation == 'deploy'
+    if: github.event_name == 'push' || inputs.operation == 'deploy' || inputs.operation == 'build'
   security-backend-security:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -232,7 +232,7 @@ jobs:
     - name: Run govulncheck
       run: "set -euo pipefail\nif [ \"${{ github.event_name }}\" = \"schedule\" ]; then\n  go install golang.org/x/vuln/cmd/govulncheck@latest\n\
         else\n  go install golang.org/x/vuln/cmd/govulncheck@v1.7.0\nfi\ngovulncheck ./...\n"
-    if: github.event_name == 'push' || inputs.operation == 'deploy'
+    if: github.event_name == 'push' || inputs.operation == 'deploy' || inputs.operation == 'build'
   security-frontend-security:
     runs-on: ubuntu-latest
     timeout-minutes: 8
@@ -251,7 +251,7 @@ jobs:
     - name: Run npm audit
       working-directory: frontend
       run: node scripts/audit-gate.mjs
-    if: github.event_name == 'push' || inputs.operation == 'deploy'
+    if: github.event_name == 'push' || inputs.operation == 'deploy' || inputs.operation == 'build'
   build-and-push:
     needs:
     - verify-frontend
@@ -297,11 +297,46 @@ jobs:
         cache-from: type=gha
         cache-to: type=gha,mode=max
         provenance: false
-  deploy:
+  verify-image:
     needs: build-and-push
     runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+    - uses: docker/login-action@v3
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    - name: Start the published image in an isolated fixture
+      env:
+        VERIFIED_IMAGE: ${{ needs.build-and-push.outputs.image }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        docker pull "$VERIFIED_IMAGE"
+        trap 'docker rm -f codex-ci-smoke >/dev/null 2>&1 || true' EXIT
+        docker run -d --name codex-ci-smoke --network none --memory 512m \
+          -e DATABASE_DRIVER=sqlite -e DATABASE_PATH=/tmp/smoke.db \
+          -e CACHE_DRIVER=memory -e CODEX_PORT=8080 \
+          -e ADMIN_SECRET=isolated-fixture-admin -e CODEX_API_KEYS=isolated-fixture-key \
+          "$VERIFIED_IMAGE"
+        healthy=false
+        for attempt in $(seq 1 40); do
+          if docker exec codex-ci-smoke wget -qO- http://127.0.0.1:8080/health | python3 -c 'import json,sys; assert json.load(sys.stdin).get("status")=="ok"'; then
+            healthy=true
+            break
+          fi
+          sleep 2
+        done
+        test "$healthy" = true
+        docker stop --time 20 codex-ci-smoke
+        test "$(docker inspect --format '{{.State.ExitCode}}' codex-ci-smoke)" = 0
+  deploy:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.operation == 'deploy')
+    needs: [build-and-push, verify-image]
+    runs-on: ubuntu-latest
     timeout-minutes: 45
-    environment: SSH-JP
+    environment: SSH-NEW
     steps:
     - uses: actions/checkout@v5
     - name: Encode the reviewed deployment program
@@ -336,6 +371,7 @@ jobs:
   push:
     branches:
     - main
+    - codex/upstream-migrate-20261129
   workflow_dispatch:
     inputs:
       operation:
@@ -343,5 +379,6 @@ jobs:
         type: choice
         options:
         - inspect
+        - build
         - deploy
         default: inspect

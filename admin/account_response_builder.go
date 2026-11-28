@@ -64,6 +64,7 @@ func (h *Handler) buildAccountResponse(
 	isAntigravityAccount := strings.EqualFold(upstreamType, auth.UpstreamAntigravity)
 	isClaudeAccount := strings.EqualFold(upstreamType, auth.UpstreamClaude)
 	isKiroAccount := strings.EqualFold(upstreamType, auth.UpstreamKiro)
+	isOpenCodeAccount := strings.EqualFold(upstreamType, auth.UpstreamOpenCode)
 	antigravityAuthKind := ""
 	if isAntigravityAccount {
 		if strings.TrimSpace(row.GetCredential("api_key")) != "" {
@@ -141,7 +142,7 @@ func (h *Handler) buildAccountResponse(
 	}
 	// 指纹收敛只作用于 Codex 官方出站路径，中转/Grok 账号不暴露该字段。
 	codexFingerprintMode := ""
-	if !isOpenAIResponsesAccount && !isGrokAccount && !isAntigravityAccount && !isClaudeAccount {
+	if !isOpenAIResponsesAccount && !isGrokAccount && !isAntigravityAccount && !isClaudeAccount && !isKiroAccount && !isOpenCodeAccount {
 		codexFingerprintMode = auth.NormalizeCodexFingerprintMode(row.GetCredential(auth.CodexFingerprintModeCredentialKey))
 	}
 	// Claude Code 指纹收敛模式仅 Claude OAuth 账号暴露；绑定时区对所有账号暴露：
@@ -231,9 +232,12 @@ func (h *Handler) buildAccountResponse(
 		Subscription:                 subscriptionStatusViewForRow(row, planType),
 		CodexLastRefreshAt:           row.GetCredential("codex_last_refresh_at"),
 		CodexRefreshError:            row.GetCredential("codex_refresh_error"),
+		ClaudeLastRefreshAt:          claudeRowOAuthRefreshMeta(row, isClaudeAccount, auth.ClaudeLastRefreshAtCredentialKey),
+		ClaudeRefreshError:           claudeRowOAuthRefreshMeta(row, isClaudeAccount, auth.ClaudeRefreshErrorCredentialKey),
+		ClaudeRefreshNextRetryAt:     claudeRowOAuthRefreshMeta(row, isClaudeAccount, auth.ClaudeRefreshNextRetryAtCredentialKey),
 		Status:                       row.Status,
 		ErrorMessage:                 row.ErrorMessage,
-		ATOnly:                       !isOpenAIResponsesAccount && !isGrokAccount && !isAntigravityAccount && !isClaudeAccount && row.GetCredential("refresh_token") == "" && row.GetCredential("access_token") != "",
+		ATOnly:                       !isOpenAIResponsesAccount && !isGrokAccount && !isAntigravityAccount && !isClaudeAccount && !isKiroAccount && !isOpenCodeAccount && row.GetCredential("refresh_token") == "" && row.GetCredential("access_token") != "",
 		CreditEnabled:                row.CreditEnabled,
 		CreditSkipUsageWindow:        row.CreditSkipUsageWindow,
 		SkipWarmTier:                 row.SkipWarmTier,
@@ -249,6 +253,12 @@ func (h *Handler) buildAccountResponse(
 		KiroLoginSource:              kiroRowString(row, auth.KiroLoginSourceCredentialKey, isKiroAccount),
 		KiroUsage:                    kiroUsageForRow(row, isKiroAccount),
 		KiroPlan:                     kiroPlanForRow(row, isKiroAccount),
+		OpenCodeAPI:                  isOpenCodeAccount,
+		OpenCodeMode:                 openCodeModeForRow(row, isOpenCodeAccount),
+		OpenCodeAnthropicBaseURL:     openCodeRowString(row, auth.OpenCodeAnthropicBaseURLCredentialKey, isOpenCodeAccount),
+		OpenCodeProtocolRules:        openCodeProtocolRulesForRow(row, isOpenCodeAccount),
+		OpenCodeCatalogModels:        openCodeCatalogModelsForRow(row, isOpenCodeAccount),
+		OpenCodeUsage:                openCodeUsageForRow(row, isOpenCodeAccount),
 		ClaudeBaseURL:                row.GetCredential(auth.ClaudeBaseURLCredentialKey),
 		AntigravityAuthKind:          antigravityAuthKind,
 		AgentIdentity:                isAgentIdentityCredentialRow(row),
@@ -413,10 +423,12 @@ func (h *Handler) buildAccountResponse(
 				}
 			}
 		}
-		if t := runtimeAccount.GetReset5hAt(); !t.IsZero() {
+		// Keep the selected pause window, status and reset times from the same usage update.
+		liveUsage := runtimeAccount.GetAccountLiveUsageSnapshot()
+		if t := liveUsage.Reset5hAt; !t.IsZero() {
 			resp.Reset5hAt = t.Format(time.RFC3339)
 		}
-		if t := runtimeAccount.GetReset7dAt(); !t.IsZero() {
+		if t := liveUsage.Reset7dAt; !t.IsZero() {
 			resp.Reset7dAt = t.Format(time.RFC3339)
 		}
 		if t := runtimeAccount.GetResetSparkAt(); !t.IsZero() {
@@ -456,8 +468,9 @@ func (h *Handler) buildAccountResponse(
 			}
 		}
 		if !isAntigravityAccount {
-			resp.Status = runtimeAccount.RuntimeStatus()
-			resp.UsingCredits = runtimeAccount.UsingCredits()
+			resp.Status = liveUsage.Status
+			resp.QuotaPauseWindow = liveUsage.QuotaPauseWindow
+			resp.UsingCredits = liveUsage.UsingCredits
 			runtimeAccount.Mu().RLock()
 			resp.ErrorMessage = runtimeAccount.ErrorMsg
 			runtimeAccount.Mu().RUnlock()
@@ -537,6 +550,13 @@ func claudeAccountUsageWindows(row *database.AccountRow) []auth.ClaudeUsageWindo
 		}
 	}
 	return windows
+}
+
+func claudeRowOAuthRefreshMeta(row *database.AccountRow, isClaude bool, key string) string {
+	if !isClaude || row == nil || claudeAuthKindForRow(row, true) != auth.ClaudeAuthKindOAuth {
+		return ""
+	}
+	return strings.TrimSpace(row.GetCredential(key))
 }
 
 func parseClaudeUsageWindows(raw string) []auth.ClaudeUsageWindow {

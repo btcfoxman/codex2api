@@ -470,6 +470,19 @@ func firstResponsesImageGenerationTool(body map[string]any) map[string]any {
 	return nil
 }
 
+// takeResponsesReasoningSummaryDelivery 提取并剥离客户端显式传入的
+// stream_options.reasoning_summary_delivery（已知选项 sequential_cutoff，
+// openai/codex#31306），其余 stream_options 子字段随顶层剥离 (issue #905)。
+func takeResponsesReasoningSummaryDelivery(body map[string]any) string {
+	options, ok := body["stream_options"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	delete(body, "stream_options")
+	delivery, _ := options["reasoning_summary_delivery"].(string)
+	return delivery
+}
+
 func moveTopLevelResponsesImageOptions(body map[string]any) bool {
 	toolMap := firstResponsesImageGenerationTool(body)
 	if len(body) == 0 || toolMap == nil {
@@ -1295,6 +1308,9 @@ func isResponsesMessageInputItem(item map[string]any) bool {
 }
 
 func normalizeResponsesInputItemIDs(body map[string]any) bool {
+	if preserveCodexOfficialInputFields(body) {
+		return false
+	}
 	inputItems, ok := body["input"].([]any)
 	if !ok {
 		return false
@@ -1321,6 +1337,9 @@ const responsesInputInternalMetadataField = "internal_chat_message_metadata_pass
 // stripResponsesInputInternalMetadata 只删 input[] 顶层项上的内部元数据字段，
 // 不碰 content/arguments 里恰好同名的用户内容。
 func stripResponsesInputInternalMetadata(body map[string]any) bool {
+	if preserveCodexOfficialInputFields(body) {
+		return false
+	}
 	inputItems, ok := body["input"].([]any)
 	if !ok {
 		return false
@@ -2602,7 +2621,10 @@ func prepareResponsesBodyWithOptions(rawBody []byte, opts responsesBodyPrepareOp
 	// Responses Lite 把工具声明搬进 input[] 的 additional_tools 载体项；顶层
 	// tools[] 的清洗必须同样覆盖那里，否则坏 schema 绕过全部修正直达上游。
 	normalizeResponsesAdditionalToolSchemas(body)
-	if shouldAutoInjectResponsesImageGenerationTool(body) {
+	// Official clients supply their own tool declarations. Avoid inventing a
+	// default image tool and its bridge instructions for the preserved shape.
+	// Explicit tools still receive the normal schema and transport handling.
+	if !preserveCodexOfficialInputFields(body) && shouldAutoInjectResponsesImageGenerationTool(body) {
 		ensureResponsesImageGenerationTool(body)
 	}
 	moveTopLevelResponsesImageOptions(body)
@@ -2647,6 +2669,9 @@ func prepareResponsesBodyWithOptions(rawBody []byte, opts responsesBodyPrepareOp
 	}
 
 	// 7. 删除 Codex 不支持的字段
+	// stream_options.reasoning_summary_delivery 是 Codex 客户端已知选项
+	// (sequential_cutoff，openai/codex#31306)，剥离后按子字段原样转发 (issue #905)。
+	delivery := takeResponsesReasoningSummaryDelivery(body)
 	// 注意：prompt_cache_retention 上游(HTTP 与 WS 路径)均不接受，会返回
 	// 400 Unsupported parameter，因此在此一并剥离，executor / wsrelay 层也各自兜底删除。
 	// 顶层 type 是 Responses WS 事件信封字段(response.create)，native WS ingress 会
@@ -2663,6 +2688,9 @@ func prepareResponsesBodyWithOptions(rawBody []byte, opts responsesBodyPrepareOp
 		"prompt_cache_retention", "safety_identifier", "type",
 	} {
 		delete(body, field)
+	}
+	if delivery != "" {
+		body["stream_options"] = map[string]any{"reasoning_summary_delivery": delivery}
 	}
 	if !opts.preservePreviousResponseID {
 		delete(body, "previous_response_id")
@@ -2948,7 +2976,7 @@ func convertMessagesToInputSlice(messages []openAIMessage) []any {
 				})
 			}
 
-		case "system":
+		case "system", "developer":
 			input = append(input, map[string]any{
 				"type":    "message",
 				"role":    "developer",
@@ -3915,6 +3943,10 @@ type TokenDetails struct {
 	CachedTokens int `json:"cached_tokens,omitempty"`
 }
 
+type CompletionTokenDetails struct {
+	ReasoningTokens int `json:"reasoning_tokens"`
+}
+
 type UsageInfo struct {
 	ImageInputTokens       int `json:"image_input_tokens,omitempty"`
 	ImageOutputTokens      int `json:"image_output_tokens,omitempty"`
@@ -3931,9 +3963,10 @@ type UsageInfo struct {
 	CacheWrite5mTokens int `json:"cache_write_5m_tokens,omitempty"`
 	CacheWrite1hTokens int `json:"cache_write_1h_tokens,omitempty"`
 	// anthropicTotalApplied 标记 InputTokens 已转换为 Anthropic 总输入口径，避免重复累加。
-	anthropicTotalApplied bool
-	PromptTokensDetails   *TokenDetails `json:"prompt_tokens_details,omitempty"`
-	InputTokensDetails    *TokenDetails `json:"input_tokens_details,omitempty"`
+	anthropicTotalApplied   bool
+	PromptTokensDetails     *TokenDetails           `json:"prompt_tokens_details,omitempty"`
+	InputTokensDetails      *TokenDetails           `json:"input_tokens_details,omitempty"`
+	CompletionTokensDetails *CompletionTokenDetails `json:"completion_tokens_details,omitempty"`
 }
 
 func newUsageInfo(inputTokens, outputTokens, reasoningTokens, cachedTokens int) *UsageInfo {
@@ -4317,14 +4350,23 @@ func (st *StreamTranslator) finalizeOrdinaryToolArguments(idx int, finalArgument
 	return newToolCallDeltaChunk(st.ChunkID, st.Model, st.Created, idx, normalized[len(current):]), false
 }
 
+func isOutputTokenLimitTerminal(event gjson.Result) bool {
+	return event.Get("type").String() == "response.incomplete" &&
+		event.Get("response.incomplete_details.reason").String() == "max_output_tokens"
+}
+
 func (st *StreamTranslator) validateTerminalFunctionCalls(parsed gjson.Result) {
 	if st.invalidToolArguments != nil {
 		return
 	}
+	atLimit := isOutputTokenLimitTerminal(parsed)
 	output := parsed.Get("response.output")
 	if output.IsArray() {
 		output.ForEach(func(_, item gjson.Result) bool {
 			if item.Get("type").String() != "function_call" {
+				return true
+			}
+			if atLimit && item.Get("status").String() != "completed" {
 				return true
 			}
 			if _, valid := normalizeOrdinaryFunctionCallArguments(item.Get("arguments").String()); !valid {
@@ -4338,7 +4380,9 @@ func (st *StreamTranslator) validateTerminalFunctionCalls(parsed gjson.Result) {
 			return true
 		})
 	}
-	if st.invalidToolArguments != nil {
+	// A length stop can leave an open call midway through a JSON argument.
+	// Explicit done events already validated the calls that actually finished.
+	if st.invalidToolArguments != nil || atLimit {
 		return
 	}
 	for idx, itemType := range st.toolCallTypes {
@@ -4638,23 +4682,38 @@ func extractUsageFromResult(usage gjson.Result) *UsageInfo {
 	}
 	inputTokens := int(usage.Get("input_tokens").Int())
 	outputTokens := int(usage.Get("output_tokens").Int())
-	reasoningTokens := int(usage.Get("output_tokens_details.reasoning_tokens").Int())
+	reasoning := usage.Get("output_tokens_details.reasoning_tokens")
 	cachedTokens := int(usage.Get("input_tokens_details.cached_tokens").Int())
-	result := newUsageInfo(inputTokens, outputTokens, reasoningTokens, cachedTokens)
+	result := newUsageInfo(inputTokens, outputTokens, int(reasoning.Int()), cachedTokens)
+	if reasoning.Type == gjson.Number && reasoning.Num >= 0 {
+		result.CompletionTokensDetails = &CompletionTokenDetails{ReasoningTokens: result.ReasoningTokens}
+	}
+	if total := usage.Get("total_tokens"); total.Type == gjson.Number {
+		result.TotalTokens = max(result.TotalTokens, int(total.Int()))
+	}
 	result.ImageInputTokens = min(max(0, int(usage.Get("input_tokens_details.image_tokens").Int())), max(0, inputTokens))
 	result.ImageOutputTokens = min(max(0, int(usage.Get("output_tokens_details.image_tokens").Int())), max(0, outputTokens))
 	result.CachedImageInputTokens = min(max(0, int(usage.Get("input_tokens_details.cached_tokens_details.image_tokens").Int())), min(result.ImageInputTokens, max(0, cachedTokens)))
+	// OpenAI Responses 的缓存写入按保留时长拆分（GPT-6.2 起）：
+	// ttl_30m_tokens → 短保留（5m 槽）、ttl_12h_tokens → 长保留（1h 槽）。
+	// Anthropic 的 cache_creation 细分走 claude_usage_semantics 路径，互不影响。
+	write30m := int(usage.Get("input_tokens_details.cache_write_tokens_details.ttl_30m_tokens").Int())
+	write12h := int(usage.Get("input_tokens_details.cache_write_tokens_details.ttl_12h_tokens").Int())
+	result.CacheWrite5mTokens = write30m
+	result.CacheWrite1hTokens = write12h
+	result.CacheWriteTokens = write30m + write12h
 	return result
 }
 
-// ExtractToolCallsFromOutputValidated extracts completed tool calls and rejects
-// malformed ordinary function arguments. Custom tool input remains free-form.
+// ExtractToolCallsFromOutputValidated validates finished function calls. At a
+// token limit, Chat carries unfinished argument strings alongside finish_reason=length.
 func ExtractToolCallsFromOutputValidated(eventData []byte) ([]ToolCallResult, error) {
 	var toolCalls []ToolCallResult
 	output := gjson.GetBytes(eventData, "response.output")
 	if !output.IsArray() {
 		return nil, nil
 	}
+	atLimit := isOutputTokenLimitTerminal(jsonbody.View(eventData))
 	var validationErr error
 	output.ForEach(func(_, item gjson.Result) bool {
 		itemType := item.Get("type").String()
@@ -4666,7 +4725,7 @@ func ExtractToolCallsFromOutputValidated(eventData []byte) ([]ToolCallResult, er
 			arguments := item.Get("arguments").String()
 			if itemType == "custom_tool_call" {
 				arguments = item.Get("input").String()
-			} else {
+			} else if !atLimit || item.Get("status").String() == "completed" {
 				normalized, valid := normalizeOrdinaryFunctionCallArguments(arguments)
 				if !valid {
 					name := strings.TrimSpace(item.Get("name").String())

@@ -1,10 +1,24 @@
-import { AccountCardSurface } from "../components/AccountCardSurface";
+import { CooldownTimer, UsingCreditsBadge } from "../components/AccountStatusIndicators";
+import AccountResetCreditBadge from "../components/AccountResetCreditBadge";
+import AccountReauthorizationForm from "../components/AccountReauthorizationForm";
+import { parseOAuthCallbackParams } from "../utils/oauthCallback";
+import { copyTextToClipboard } from "../utils/copyTextToClipboard";
+import { getAccountQuotaPausePresentation } from "@/lib/accountQuotaPause";
+import { AccountCardSurface, AccountCardHeader, AccountCardBody, AccountCardDetailLink, AccountCardMetric, AccountCardTimestamp } from "../components/AccountCardSurface";
 import AccountUsageBar from "../components/AccountUsageBar";
 import APIKeyMultiSelect from "../components/APIKeyMultiSelect";
-import PlanBadge, { normalizePlanType } from "../components/AccountPlanBadge";
+import {
+  exceedsFolderImportBatchLimit,
+  MAX_FOLDER_IMPORT_BATCHES,
+  runMixedAccountImport,
+  sendAccountImportBatches,
+  splitAccountImportFiles,
+} from "../lib/accountImportBatches";
+import PlanBadge, { isSparkUsagePlan, normalizePlanType } from "../components/AccountPlanBadge";
 import { useIntelligenceBars } from "../hooks/useIntelligenceBars";
 import AccountIntelligenceBar, { AccountIntelligenceActions } from "../components/AccountIntelligenceBar";
 import type { IntelligenceBar } from "../lib/intelligenceCheck";
+import { accountGroupChanges } from "../lib/accountQuickConfig";
 import type { ChangeEvent, DragEvent, ReactNode } from "react";
 import { memo, useCallback, useEffect, useRef, useState, useMemo } from "react";
 
@@ -41,6 +55,7 @@ import GrokAccounts from "./GrokAccounts";
 import AntigravityAccounts from "./AntigravityAccounts";
 import ClaudeAccounts from "./ClaudeAccounts";
 import KiroAccounts from "./KiroAccounts";
+import OpenCodeAccounts from "./OpenCodeAccounts";
 import { mergeAccountLiveState, useAccountLiveState } from "../hooks/useAccountLiveState";
 import PageHeader from "../components/PageHeader";
 import {
@@ -278,11 +293,8 @@ import ChipInput from "../components/ChipInput";
 
 const OPERATION_PROGRESS_FLUSH_INTERVAL_MS = 200;
 
-// 账号导入的体积约束。后端对导入端点放宽到 200MB;单个文件无法再切分,超过
-// 上限直接拒绝。多文件按累计大小切成多批,每批控制在 150MB 内(留余量给
-// multipart 边界与其它表单字段),避免单个请求体触发后端上限。
+// Single files cannot be split; multipart batch limits are applied separately.
 const IMPORT_MAX_FILE_BYTES = 200 * 1024 * 1024;
-const IMPORT_BATCH_MAX_BYTES = 150 * 1024 * 1024;
 const API_BALANCE_CACHE_TTL_MS = 60_000;
 const API_BALANCE_ERROR_CACHE_TTL_MS = 15_000;
 
@@ -386,25 +398,6 @@ function AccountConcurrencyBadge({ account }: { account: AccountRow }) {
       )}
     </span>
   );
-}
-
-// splitFilesIntoBatches 按累计字节大小把文件分批。单个文件即便超过 batchMax
-// 也自成一批(交由后端上限兜底),保证每个文件都被投递。
-function splitFilesIntoBatches(files: File[], batchMax: number): File[][] {
-  const batches: File[][] = [];
-  let current: File[] = [];
-  let currentSize = 0;
-  for (const file of files) {
-    if (current.length > 0 && currentSize + file.size > batchMax) {
-      batches.push(current);
-      current = [];
-      currentSize = 0;
-    }
-    current.push(file);
-    currentSize += file.size;
-  }
-  if (current.length > 0) batches.push(current);
-  return batches.length > 0 ? batches : [[]];
 }
 
 const ACCOUNT_ANALYSIS_VISIBILITY_KEY = "codex2api:accounts:analysis-visible";
@@ -689,6 +682,7 @@ function TimezoneSelect({
   return (
     <div className="mt-3 space-y-1.5">
       <Select
+        aria-label={t("accounts.codexTimezoneTitle")}
         value={choice}
         disabled={disabled}
         onValueChange={(next) => {
@@ -713,6 +707,7 @@ function TimezoneSelect({
       ) : null}
       {custom ? (
         <Input
+          aria-label={t("accounts.codexTimezoneCustom")}
           value={value}
           disabled={disabled}
           onChange={(e) => onChange(e.target.value)}
@@ -720,6 +715,29 @@ function TimezoneSelect({
         />
       ) : null}
     </div>
+  );
+}
+
+function NewAccountTimezoneField({
+  value,
+  onChange,
+  disabled,
+}: Pick<TimezoneSelectProps, "value" | "onChange" | "disabled">) {
+  const { t } = useTranslation();
+  const [custom, setCustom] = useState(() => Boolean(value && !findClaudeTimezoneOption(value)));
+  return (
+    <fieldset className="mt-4 min-w-0">
+      <legend className="text-sm font-semibold text-muted-foreground">
+        {t("accounts.codexTimezoneTitle")}
+      </legend>
+      <TimezoneSelect
+        value={value}
+        custom={custom}
+        disabled={disabled}
+        onChange={onChange}
+        onCustomChange={setCustom}
+      />
+    </fieldset>
   );
 }
 
@@ -894,24 +912,6 @@ function showsAccountHrefLink(account: AccountRow): boolean {
       account.grok_api ||
       account.account_href?.trim(),
   );
-}
-
-function parseOAuthCallbackParams(rawUrl: string): { code: string; state: string } {
-  const raw = rawUrl.trim();
-  try {
-    const url = new URL(raw);
-    return {
-      code: url.searchParams.get("code") ?? "",
-      state: url.searchParams.get("state") ?? "",
-    };
-  } catch {
-    const qs = raw.includes("?") ? raw.split("?")[1] : raw;
-    const params = new URLSearchParams(qs);
-    return {
-      code: params.get("code") ?? "",
-      state: params.get("state") ?? "",
-    };
-  }
 }
 
 function formatDispatchCountLimitInput(value?: number | null): string {
@@ -1135,41 +1135,6 @@ interface AccountRowActions {
   openModelsEditor: (account: AccountRow) => void;
   remove: (account: AccountRow) => void;
   usageRefreshed: () => void;
-}
-
-function formatCountdownRemaining(untilMs: number, nowMs: number): string {
-  const diff = Math.max(0, untilMs - nowMs);
-  if (diff <= 0) return "";
-  const hours = Math.floor(diff / 3600000);
-  const minutes = Math.floor((diff % 3600000) / 60000);
-  const seconds = Math.floor((diff % 60000) / 1000);
-  if (hours > 0) {
-    return `${hours}h ${String(minutes).padStart(2, "0")}m ${String(seconds).padStart(2, "0")}s`;
-  }
-  if (minutes > 0) {
-    return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
-  }
-  return `${seconds}s`;
-}
-
-function useCountdownRemaining(until?: string): string {
-  const [remaining, setRemaining] = useState("");
-
-  useEffect(() => {
-    if (!until) {
-      setRemaining("");
-      return;
-    }
-    const target = new Date(until).getTime();
-    const update = () => {
-      setRemaining(formatCountdownRemaining(target, Date.now()));
-    };
-    update();
-    const id = setInterval(update, 1000);
-    return () => clearInterval(id);
-  }, [until]);
-
-  return remaining;
 }
 
 // memo 边界:宿主 Accounts 组件有上百个 state,任何弹窗/表单/进度条状态变化都会
@@ -1848,7 +1813,9 @@ export default function Accounts() {
         ? "claude"
         : normalizedPath.endsWith("/accounts/kiro")
           ? "kiro"
-          : "codex";
+          : normalizedPath.endsWith("/accounts/opencode")
+            ? "opencode"
+            : "codex";
   const { channels: visibleChannels, isChannelVisible } = useVisibleChannels();
   // 设置页隐藏了某个渠道后，直接打开它的账号路由要回落到 Codex 视图。
   useEffect(() => {
@@ -1865,7 +1832,9 @@ export default function Accounts() {
               ? "/accounts/claude"
               : view === "kiro"
                 ? "/accounts/kiro"
-                : "/accounts",
+                : view === "opencode"
+                  ? "/accounts/opencode"
+                  : "/accounts",
       );
     },
     [navigate],
@@ -1948,6 +1917,11 @@ export default function Accounts() {
     session_token: "",
     proxy_url: "",
   });
+  const [addTimezone, setAddTimezone] = useState("");
+  const openAddAccount = () => {
+    setAddTimezone("");
+    setShowAdd(true);
+  };
   const [addCustomHeadersText, setAddCustomHeadersText] = useState("");
   const [workspaceRouteID, setWorkspaceRouteID] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -2077,6 +2051,7 @@ export default function Accounts() {
   const [editOpenAIModelsLoading, setEditOpenAIModelsLoading] = useState(false);
   const [importing, setImporting] = useState(false);
   const [showImportPicker, setShowImportPicker] = useState(false);
+  const [importTimezone, setImportTimezone] = useState("");
   const [importProxyUrl, setImportProxyUrl] = useState("");
   const [importCustomHeadersText, setImportCustomHeadersText] = useState("");
   const [importWorkspaceRouteID, setImportWorkspaceRouteID] = useState("");
@@ -2125,6 +2100,7 @@ export default function Accounts() {
     failed: 0,
     done: false,
   });
+  const [importPreflight, setImportPreflight] = useState<{ current: number; total: number } | null>(null);
   // 导入后的邀请积分引导。ids 是本次导入新建的账号,后端会过滤出能发邀请的。
   const [inviteGuide, setInviteGuide] = useState<{ show: boolean; ids: number[] }>({
     show: false,
@@ -3612,34 +3588,28 @@ export default function Accounts() {
     }
   }, [allPageSelected, pagedAccountIds]);
 
+  const addTimezoneField = (
+    <NewAccountTimezoneField
+      value={addTimezone}
+      onChange={setAddTimezone}
+      disabled={oauthGenerating || submitting || agentIdentityFilesImporting}
+    />
+  );
+
   const handleAdd = async (credential: "rt" | "st" = "rt") => {
     const parsedCustomHeaders = parseCustomHeadersText(addCustomHeadersText);
     if (!parsedCustomHeaders.ok) {
       showToast("自定义请求头必须是 JSON 对象，且所有值必须是字符串", "error");
       return;
     }
-    const payload: AddAccountRequest =
-      credential === "st"
-        ? {
-            ...addForm,
-            refresh_token: "",
-            allow_duplicate: allowDuplicate,
-            custom_headers: applyWorkspaceRouteHeader(
-              parsedCustomHeaders.value,
-              workspaceRouteID,
-            ),
-            group_ids: importGroupIds,
-          }
-        : {
-            ...addForm,
-            session_token: "",
-            allow_duplicate: allowDuplicate,
-            custom_headers: applyWorkspaceRouteHeader(
-              parsedCustomHeaders.value,
-              workspaceRouteID,
-            ),
-            group_ids: importGroupIds,
-          };
+    const payload: AddAccountRequest = {
+      ...addForm,
+      ...(credential === "st" ? { refresh_token: "" } : { session_token: "" }),
+      timezone: addTimezone.trim() || undefined,
+      allow_duplicate: allowDuplicate,
+      custom_headers: applyWorkspaceRouteHeader(parsedCustomHeaders.value, workspaceRouteID),
+      group_ids: importGroupIds,
+    };
     if (
       !payload.refresh_token?.trim() &&
       !payload.session_token?.trim()
@@ -3696,6 +3666,7 @@ export default function Accounts() {
       // 身份去重/合并结果（已有账号更新、重复跳过）。
       const res = await postAdminSSE("/accounts/at?stream=true", {
         ...atForm,
+        timezone: addTimezone.trim() || undefined,
         allow_duplicate: allowDuplicate,
         custom_headers: applyWorkspaceRouteHeader(
           parsedCustomHeaders.value,
@@ -3802,13 +3773,13 @@ export default function Accounts() {
       const items = Array.isArray(parsed) ? parsed : [parsed];
       const blob = new Blob([JSON.stringify(items)], { type: "application/json" });
       const file = new File([blob], "session.json", { type: "application/json" });
-      await importFiles(
-        [file],
-        "json",
-        sessionProxyUrl,
-        addCustomHeadersText,
+      const imported = await importFiles([file], "json", {
+        proxyUrl: sessionProxyUrl,
+        customHeadersText: addCustomHeadersText,
         workspaceRouteID,
-      );
+        timezone: addTimezone,
+      });
+      if (!imported) return;
       setShowAdd(false);
       setSessionJson("");
       setAddCustomHeadersText("");
@@ -3833,6 +3804,7 @@ export default function Accounts() {
       const res = await api.importCodexAgentIdentity({
         auth_json: agentIdentityJson,
         proxy_url: agentIdentityProxyUrl.trim() || undefined,
+        timezone: addTimezone.trim() || undefined,
       });
       showToast(
         res.email
@@ -3864,6 +3836,7 @@ export default function Accounts() {
       const res = await api.batchImportCodexAgentIdentity({
         files,
         proxy_url: agentIdentityProxyUrl.trim() || undefined,
+        timezone: addTimezone.trim() || undefined,
       });
       setAgentIdentityFilesResult(res);
       if (res.imported > 0) {
@@ -4016,7 +3989,10 @@ export default function Accounts() {
   };
 
   const startOAuthSession = async () => {
-    const result = await api.generateOAuthURL({ proxy_url: oauthProxyUrl });
+    const result = await api.generateOAuthURL({
+      proxy_url: oauthProxyUrl,
+      timezone: addTimezone.trim() || undefined,
+    });
     setOauthSession(result);
     setOauthCallbackUrl("");
     setOauthStep("exchange");
@@ -4332,14 +4308,17 @@ export default function Accounts() {
   const importFiles = async (
     files: File[],
     format: "txt" | "json" | "json_at" | "at_txt",
-    proxyOverride?: string,
-    customHeadersText?: string,
-    workspaceOverride?: string,
+    options: {
+      proxyUrl?: string;
+      customHeadersText?: string;
+      workspaceRouteID?: string;
+      timezone?: string;
+    } = {},
   ) => {
-    const parsedCustomHeaders = parseCustomHeadersText(customHeadersText ?? "");
+    const parsedCustomHeaders = parseCustomHeadersText(options.customHeadersText ?? "");
     if (!parsedCustomHeaders.ok) {
       showToast("自定义请求头必须是 JSON 对象，且所有值必须是字符串", "error");
-      return;
+      return false;
     }
 
     // 单个文件超过后端导入上限(200MB)无法再切分,直接拒绝并提示。
@@ -4352,12 +4331,22 @@ export default function Accounts() {
         }),
         "error",
       );
-      return;
+      return false;
     }
 
-    // 按累计大小把文件切成多批,每批控制在 IMPORT_BATCH_MAX_BYTES 内,避免单个
-    // 请求体过大触发后端限制;后端导入无状态且按凭据幂等去重,分批完全安全。
-    const batches = splitFilesIntoBatches(files, IMPORT_BATCH_MAX_BYTES);
+    if (!files.length) return false;
+    const isJSON = format === "json" || format === "json_at";
+    const batches = splitAccountImportFiles(files);
+    if (exceedsFolderImportBatchLimit(batches, isJSON)) {
+      showToast(
+        t("accounts.importTooManyBatches", {
+          count: batches.length,
+          max: MAX_FOLDER_IMPORT_BATCHES,
+        }),
+        "error",
+      );
+      return false;
+    }
 
     setImporting(true);
     setImportProgress({
@@ -4385,38 +4374,49 @@ export default function Accounts() {
     // 本次导入注册进代理池的代理统计,跨批累加后在结束 toast 里汇报。
     const proxySummary = { imported: 0, skipped: 0, warnings: [] as string[] };
     // 只有 JSON 系格式的文件才可能携带代理,后端也只对这两种格式认这个开关。
-    const carriesFileProxies =
-      importFileProxies && (format === "json" || format === "json_at");
+    const carriesFileProxies = importFileProxies && isJSON;
 
+    const makeForm = (batch: File[]) => {
+      const formData = new FormData();
+      if (format !== "txt") formData.append("format", format);
+      const trimmedImportProxy = (options.proxyUrl ?? importProxyUrl).trim();
+      if (trimmedImportProxy) formData.append("proxy_url", trimmedImportProxy);
+      const timezone = options.timezone?.trim();
+      if (timezone) formData.append("timezone", timezone);
+      if (carriesFileProxies) formData.append("import_proxy", "true");
+      const routedHeaders = applyOptionalWorkspaceRouteHeader(
+        parsedCustomHeaders.value,
+        options.workspaceRouteID,
+      );
+      if (routedHeaders) {
+        formData.append("custom_headers", JSON.stringify(routedHeaders));
+      }
+      if (allowDuplicate) formData.append("allow_duplicate", "true");
+      if (importGroupIds.length > 0) {
+        formData.append("group_ids", JSON.stringify(importGroupIds));
+      }
+      for (const f of batch) formData.append("file", f);
+      return formData;
+    };
+
+    let completedBatches = 0;
     try {
-      for (let i = 0; i < batches.length; i++) {
-        const batch = batches[i];
-        const formData = new FormData();
-        if (format !== "txt") formData.append("format", format);
-        const trimmedImportProxy = (proxyOverride ?? importProxyUrl).trim();
-        if (trimmedImportProxy) formData.append("proxy_url", trimmedImportProxy);
-        if (carriesFileProxies) formData.append("import_proxy", "true");
-        const routedHeaders = applyOptionalWorkspaceRouteHeader(
-          parsedCustomHeaders.value,
-          workspaceOverride,
-        );
-        if (routedHeaders) {
-          formData.append("custom_headers", JSON.stringify(routedHeaders));
-        }
-        if (allowDuplicate) formData.append("allow_duplicate", "true");
-        if (importGroupIds.length > 0) {
-          formData.append("group_ids", JSON.stringify(importGroupIds));
-        }
-        for (const f of batch) formData.append("file", f);
-
-        const res = await fetch("/api/admin/accounts/import", {
+      const adminKey = getAdminKey();
+      const responses = sendAccountImportBatches(
+        batches,
+        isJSON,
+        makeForm,
+        (path, headers, body) => fetch(path, {
           method: "POST",
-          body: formData,
-          headers: getAdminKey() ? { "X-Admin-Key": getAdminKey() } : {},
-        });
-
+          body,
+          headers: { ...headers, ...(adminKey ? { "X-Admin-Key": adminKey } : {}) },
+        }),
+        setImportPreflight,
+      );
+      let batchIndex = 0;
+      for await (const res of responses) {
         // 只有最后一批完成后才标记 done,让进度条在多批之间保持运行态。
-        const isLastBatch = i === batches.length - 1;
+        const isLastBatch = ++batchIndex === batches.length;
         if (res.headers.get("content-type")?.includes("text/event-stream")) {
           await readImportSSE(
             res,
@@ -4425,17 +4425,34 @@ export default function Accounts() {
             importedAccountIDs,
             proxySummary,
           );
+          completedBatches++;
         } else {
-          const data = await res.json();
+          const data = res.ok ? await res.json() : await res.json().catch(() => ({}));
           if (!res.ok) {
-            setImportProgress((p) => ({ ...p, show: false }));
-            showToast(
-              data.error
-                ? t("accounts.importFailedWithReason", { error: data.error })
-                : t("accounts.importFailed"),
-              "error",
-            );
-            return;
+            if (completedBatches > 0) {
+              setImportProgress({ show: true, ...totals, done: true });
+              void reload();
+              showToast(
+                data.error
+                  ? t("accounts.importPartialFailedWithReason", {
+                      completed: completedBatches,
+                      error: data.error,
+                    })
+                  : t("accounts.importPartialFailed", {
+                      completed: completedBatches,
+                    }),
+                "error",
+              );
+            } else {
+              setImportProgress((p) => ({ ...p, show: false }));
+              showToast(
+                data.error
+                  ? t("accounts.importFailedWithReason", { error: data.error })
+                  : t("accounts.importFailed"),
+                "error",
+              );
+            }
+            return false;
           }
           totals.current += data.total ?? 0;
           totals.total += data.total ?? 0;
@@ -4449,6 +4466,7 @@ export default function Accounts() {
           if (data.warning && !proxySummary.warnings.includes(data.warning)) {
             proxySummary.warnings.push(data.warning);
           }
+          completedBatches++;
           setImportProgress({ show: true, ...totals, done: isLastBatch });
           if (isLastBatch) void reload();
         }
@@ -4475,7 +4493,11 @@ export default function Accounts() {
       if (importedAccountIDs.length > 0) {
         void maybeOpenInviteGuide(importedAccountIDs);
       }
+      return true;
     } catch (error) {
+      if (completedBatches > 0) {
+        void reload();
+      }
       setImportProgress({
         show: true,
         current: Math.max(totals.current, 1),
@@ -4487,9 +4509,15 @@ export default function Accounts() {
         done: true,
       });
       showToast(
-        t("accounts.importFailedWithReason", { error: getErrorMessage(error) }),
+        completedBatches > 0
+          ? t("accounts.importPartialFailedWithReason", {
+              completed: completedBatches,
+              error: getErrorMessage(error),
+            })
+          : t("accounts.importFailedWithReason", { error: getErrorMessage(error) }),
         "error",
       );
+      return false;
     } finally {
       setImporting(false);
     }
@@ -4593,12 +4621,12 @@ export default function Accounts() {
         (f) => f.name.split(".").pop()?.toLowerCase() === "json",
       );
 
-      if (jsonFiles.length > 0) {
-        await importFiles(jsonFiles, "json");
-      }
-      if (txtFiles.length > 0) {
-        await importFiles(txtFiles, "txt");
-      }
+      await runMixedAccountImport(
+        jsonFiles.length > 0,
+        txtFiles.length > 0,
+        () => importFiles(jsonFiles, "json"),
+        () => importFiles(txtFiles, "txt"),
+      );
       return;
     }
 
@@ -4618,12 +4646,18 @@ export default function Accounts() {
       }
     }
 
-    if (jsonFiles.length > 0) {
-      await importFiles(jsonFiles, "json");
-    }
-    if (txtFiles.length > 0) {
-      await importFiles(txtFiles, "txt");
-    }
+    await runMixedAccountImport(
+      jsonFiles.length > 0,
+      txtFiles.length > 0,
+      () => importFiles(jsonFiles, "json"),
+      () => importFiles(txtFiles, "txt"),
+    );
+  };
+
+  const fileImportOptions = {
+    customHeadersText: importCustomHeadersText,
+    workspaceRouteID: importWorkspaceRouteID.trim() || undefined,
+    timezone: importTimezone,
   };
 
   const handleFileImport = async (event: ChangeEvent<HTMLInputElement>) => {
@@ -4634,13 +4668,7 @@ export default function Accounts() {
       return;
     }
     setShowImportPicker(false);
-    await importFiles(
-      files,
-      "txt",
-      undefined,
-      importCustomHeadersText,
-      importWorkspaceRouteID.trim() || undefined,
-    );
+    await importFiles(files, "txt", fileImportOptions);
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
@@ -4648,13 +4676,7 @@ export default function Accounts() {
     const files = event.target.files;
     if (!files || files.length === 0) return;
     setShowImportPicker(false);
-    await importFiles(
-      Array.from(files),
-      "json",
-      undefined,
-      importCustomHeadersText,
-      importWorkspaceRouteID.trim() || undefined,
-    );
+    await importFiles(Array.from(files), "json", fileImportOptions);
     if (jsonInputRef.current) jsonInputRef.current.value = "";
   };
 
@@ -4662,13 +4684,7 @@ export default function Accounts() {
     const files = event.target.files;
     if (!files || files.length === 0) return;
     setShowImportPicker(false);
-    await importFiles(
-      Array.from(files),
-      "json_at",
-      undefined,
-      importCustomHeadersText,
-      importWorkspaceRouteID.trim() || undefined,
-    );
+    await importFiles(Array.from(files), "json_at", fileImportOptions);
     if (jsonAtInputRef.current) jsonAtInputRef.current.value = "";
   };
 
@@ -4680,13 +4696,7 @@ export default function Accounts() {
       return;
     }
     setShowImportPicker(false);
-    await importFiles(
-      files,
-      "at_txt",
-      undefined,
-      importCustomHeadersText,
-      importWorkspaceRouteID.trim() || undefined,
-    );
+    await importFiles(files, "at_txt", fileImportOptions);
     if (atFileInputRef.current) atFileInputRef.current.value = "";
   };
 
@@ -4713,26 +4723,16 @@ export default function Accounts() {
       (f) => f.name.split(".").pop()?.toLowerCase() === "json",
     );
 
-    if (jsonFiles.length > 0) {
-      await importFiles(
-        jsonFiles,
-        "json",
-        undefined,
-        importCustomHeadersText,
-        importWorkspaceRouteID.trim() || undefined,
+    try {
+      await runMixedAccountImport(
+        jsonFiles.length > 0,
+        txtFiles.length > 0,
+        () => importFiles(jsonFiles, "json", fileImportOptions),
+        () => importFiles(txtFiles, "txt", fileImportOptions),
       );
+    } finally {
+      if (folderInputRef.current) folderInputRef.current.value = "";
     }
-    if (txtFiles.length > 0) {
-      await importFiles(
-        txtFiles,
-        "txt",
-        undefined,
-        importCustomHeadersText,
-        importWorkspaceRouteID.trim() || undefined,
-      );
-    }
-
-    if (folderInputRef.current) folderInputRef.current.value = "";
   };
 
   const handlePasteImport = async () => {
@@ -4748,13 +4748,8 @@ export default function Accounts() {
     }
     const blob = new Blob([JSON.stringify(items)], { type: "application/json" });
     const file = new File([blob], "paste.json", { type: "application/json" });
-    await importFiles(
-      [file],
-      "json",
-      undefined,
-      importCustomHeadersText,
-      importWorkspaceRouteID.trim() || undefined,
-    );
+    const imported = await importFiles([file], "json", fileImportOptions);
+    if (!imported) return;
     setShowPasteImport(false);
     setPasteImportText("");
   };
@@ -4790,7 +4785,11 @@ export default function Accounts() {
       }
       const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
       if (format === "json") {
-        const blob = new Blob([JSON.stringify(data, null, 2)], {
+        // CPA 要求认证文件顶层是单个 JSON 对象：只导出一个账号时直接写对象，
+        // 多账号仍用数组（供备份/迁移）。
+        const payload =
+          data.length === 1 ? JSON.stringify(data[0], null, 2) : JSON.stringify(data, null, 2);
+        const blob = new Blob([payload], {
           type: "application/json",
         });
         downloadBlob(blob, `codex2api-codex-${ts}-${data.length}.json`);
@@ -5348,11 +5347,15 @@ export default function Accounts() {
 
   const handleQuickGroupSave = async () => {
     if (!quickGroupAccount) return;
+    const changes = accountGroupChanges(quickGroupAccount.group_ids ?? [], quickGroupIds);
+    if (!changes.group_ids) {
+      setQuickGroupAccount(null);
+      setQuickGroupIds([]);
+      return;
+    }
     setQuickGroupSubmitting(true);
     try {
-      await api.updateAccountScheduler(quickGroupAccount.id, {
-        group_ids: quickGroupIds,
-      });
+      await api.updateAccountScheduler(quickGroupAccount.id, changes);
       showToast(t("accounts.groupQuickSaveDone"));
       await Promise.all([reload(), reloadGroups()]);
       setQuickGroupAccount(null);
@@ -6070,7 +6073,7 @@ export default function Accounts() {
         allowed_api_key_ids: allowedAPIKeySelection,
         proxy_url: editProxyUrl.trim() || null,
         tags: editTags,
-        group_ids: editGroupIds,
+        ...accountGroupChanges(editingAccount.group_ids ?? [], editGroupIds),
         auto_pause_5h_threshold: percentThresholdInputToRatio(
           editAutoPause5hThresholdInput,
         ),
@@ -6345,14 +6348,17 @@ export default function Accounts() {
           ["antigravity", t("accounts.providerViewAntigravity")],
           ["claude", t("accounts.providerViewClaude")],
           ["kiro", t("accounts.providerViewKiro")],
+          ["opencode", t("accounts.providerViewOpenCode", { defaultValue: "OpenCode" })],
         ] as const
       ).filter(([key]) => visibleChannels.includes(key)),
     [t, visibleChannels],
   );
   const providerSwitcher = useMemo(() => (
     <div
-      className="relative grid w-full max-w-[680px] items-center rounded-lg border border-border bg-muted/40 p-0.5"
-      style={{ gridTemplateColumns: `repeat(${providerSwitcherOptions.length}, minmax(0, 1fr))` }}
+      className="relative inline-grid min-w-0 max-w-full items-center rounded-lg border border-border bg-muted/40 p-0.5"
+      style={{
+        gridTemplateColumns: `repeat(${providerSwitcherOptions.length}, minmax(0, 1fr))`,
+      }}
     >
       <span
         aria-hidden
@@ -6368,14 +6374,15 @@ export default function Accounts() {
           type="button"
           onClick={() => setProviderView(key)}
           aria-pressed={providerView === key}
+          title={label}
           className={cn(
-            "relative z-10 inline-flex min-w-0 items-center justify-center gap-1 rounded-md px-1.5 py-2 text-xs font-semibold transition-all duration-200 active:scale-[0.97] sm:gap-2 sm:px-3 sm:text-sm",
+            "relative z-10 inline-flex min-w-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-xs font-semibold transition-all duration-200 active:scale-[0.97] sm:px-3 sm:text-sm",
             providerView === key
               ? "text-foreground"
               : "text-muted-foreground opacity-75 grayscale hover:opacity-100 hover:grayscale-0 hover:text-foreground",
           )}
         >
-          <ChannelLogo channel={key} size={18} />
+          <ChannelLogo channel={key} size={16} />
           <span className="min-w-0 truncate">{label}</span>
         </button>
       ))}
@@ -6439,6 +6446,14 @@ export default function Accounts() {
     return (
       <div key="provider-kiro" className="animate-channel-switch-in">
         <KiroAccounts headerSlot={providerSwitcher} />
+      </div>
+    );
+  }
+
+  if (providerView === "opencode") {
+    return (
+      <div key="provider-opencode" className="animate-channel-switch-in">
+        <OpenCodeAccounts headerSlot={providerSwitcher} />
       </div>
     );
   }
@@ -6509,11 +6524,12 @@ export default function Accounts() {
             actionsBelow
             autoRefresh={accountAutoRefresh}
             titleAdornment={
-              <div className="flex items-center gap-2">
+              <div className="flex max-w-full flex-wrap items-center gap-2">
                 {providerSwitcher}
                 <Select
-                  className="w-32"
+                  className="w-auto shrink-0"
                   compact
+                  dropdownFitContent
                   value={pageMode}
                   onValueChange={(value) => {
                     const mode = value === "personal" ? "personal" : "pool";
@@ -6523,9 +6539,18 @@ export default function Accounts() {
                     setPageMode(mode);
                   }}
                   options={[
-                    { value: "pool", label: t("accounts.pageModePool") },
-                    { value: "personal", label: t("accounts.pageModePersonal") },
-                  ]}
+                    { value: "pool", label: t("accounts.pageModePool"), icon: Rows3 },
+                    { value: "personal", label: t("accounts.pageModePersonal"), icon: LayoutGrid },
+                  ].map(({ value, label, icon: Icon }) => ({
+                    value,
+                    label,
+                    content: (
+                      <span className="flex items-center gap-2 whitespace-nowrap font-medium">
+                        <Icon aria-hidden="true" className="size-4 shrink-0" />
+                        {label}
+                      </span>
+                    ),
+                  }))}
                 />
               </div>
             }
@@ -6657,7 +6682,7 @@ export default function Accounts() {
                       <Button
                         size="sm"
                         className="min-w-0 sm:flex-none"
-                        onClick={() => setShowAdd(true)}
+                        onClick={openAddAccount}
                       >
                         <Plus className="size-3.5" />
                         {t("accounts.addAccount")}
@@ -6702,7 +6727,10 @@ export default function Accounts() {
                         size="sm"
                         className="shrink-0"
                         disabled={importing}
-                        onClick={() => setShowImportPicker(true)}
+                        onClick={() => {
+                          setImportTimezone("");
+                          setShowImportPicker(true);
+                        }}
                       >
                         <Upload className="size-3.5" />
                         <span className="hidden md:inline">
@@ -7665,7 +7693,7 @@ export default function Accounts() {
                 emptyTitle={t("accounts.noData")}
                 emptyDescription={t("accounts.noDataDesc")}
                 action={
-                  <Button onClick={() => setShowAdd(true)}>
+                  <Button onClick={openAddAccount}>
                     {t("accounts.addAccount")}
                   </Button>
                 }
@@ -8257,6 +8285,7 @@ export default function Accounts() {
                       proxy_url: value,
                     })),
                 })}
+                {addTimezoneField}
                 {renderWorkspaceRouteInput()}
                 {renderCustomHeadersTextarea({
                   value: addCustomHeadersText,
@@ -8290,6 +8319,7 @@ export default function Accounts() {
                       proxy_url: value,
                     })),
                 })}
+                {addTimezoneField}
                 {renderWorkspaceRouteInput()}
                 {renderCustomHeadersTextarea({
                   value: addCustomHeadersText,
@@ -8326,6 +8356,7 @@ export default function Accounts() {
                       proxy_url: value,
                     })),
                 })}
+                {addTimezoneField}
                 {renderWorkspaceRouteInput()}
                 {renderCustomHeadersTextarea({
                   value: addCustomHeadersText,
@@ -8356,6 +8387,7 @@ export default function Accounts() {
                   label: t("accounts.importProxyLabel"),
                   onChange: setSessionProxyUrl,
                 })}
+                {addTimezoneField}
                 {renderWorkspaceRouteInput()}
                 {renderCustomHeadersTextarea({
                   value: addCustomHeadersText,
@@ -8627,6 +8659,11 @@ export default function Accounts() {
                 <div className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-800 dark:border-blue-800 dark:bg-blue-950/50 dark:text-blue-300">
                   {t("accounts.agentIdentityHint")}
                 </div>
+                {renderProxyInput({
+                  value: agentIdentityProxyUrl,
+                  onChange: setAgentIdentityProxyUrl,
+                })}
+                {addTimezoneField}
                 <div>
                   <label className="block mb-2 text-sm font-semibold text-muted-foreground">
                     {t("accounts.agentIdentityJsonLabel")} *
@@ -8719,11 +8756,6 @@ export default function Accounts() {
                     </div>
                   ) : null}
                 </div>
-
-                {renderProxyInput({
-                  value: agentIdentityProxyUrl,
-                  onChange: setAgentIdentityProxyUrl,
-                })}
               </div>
             ) : (
               <div className="space-y-5">
@@ -8753,6 +8785,7 @@ export default function Accounts() {
                       placeholder: t("accounts.oauthProxyUrlPlaceholder"),
                       onChange: setOauthProxyUrl,
                     })}
+                    {addTimezoneField}
                   </>
                 ) : (
                   <>
@@ -8871,6 +8904,7 @@ export default function Accounts() {
               <p className="text-[11px] text-muted-foreground">
                 {t("accounts.importProxyHint")}
               </p>
+              <NewAccountTimezoneField value={importTimezone} onChange={setImportTimezone} />
               {renderCustomHeadersTextarea({
                 value: importCustomHeadersText,
                 onChange: setImportCustomHeadersText,
@@ -9850,102 +9884,15 @@ export default function Accounts() {
                     </div>
                   </div>
                 ) : editTab === "account" && isOAuthAccount(editingAccount) ? (
-                  <div className="space-y-4">
-                    <div className="rounded-xl border border-border/80 bg-muted/30 p-4.5 text-sm text-muted-foreground">
-                      <p className="font-semibold text-foreground mb-1">
-                        {t("accounts.oauthEditIntroTitle")}
-                      </p>
-                      <p>{t("accounts.oauthEditIntroDesc")}</p>
-                    </div>
-                    <div>
-                      <label className="block mb-2 text-xs font-semibold text-muted-foreground">
-                        {t("accounts.oauthCurrentAccount")}
-                      </label>
-                      <div className="rounded-lg border border-dashed border-border bg-muted/20 px-3 py-2 text-sm text-muted-foreground">
-                        {formatAccountName(editingAccount)}
-                      </div>
-                    </div>
-                    {editOAuthStep === "generate" ? (
-                      <>
-                        <div className="rounded-xl border border-border/80 bg-muted/30 p-4.5 text-sm text-muted-foreground">
-                          <p className="font-semibold text-foreground mb-1">
-                            {t("accounts.oauthStep1Title")}
-                          </p>
-                          <p>{t("accounts.oauthStep1Desc")}</p>
-                        </div>
-                        {renderProxyInput({
+                  <AccountReauthorizationForm accountName={formatAccountName(editingAccount)} step={editOAuthStep}
+                    session={editOAuthSession} callbackUrl={editOAuthCallbackUrl} onCallbackChange={setEditOAuthCallbackUrl}
+                    onCopy={handleEditOAuthCopyLink} onRestart={handleEditOAuthRestart} busy={editOAuthGenerating}
+                    extraSettings={editOAuthStep === "generate" && renderProxyInput({
                           value: editOAuthProxyUrl,
                           label: t("accounts.oauthProxyUrl"),
                           placeholder: t("accounts.oauthProxyUrlPlaceholder"),
                           onChange: setEditOAuthProxyUrl,
-                        })}
-                      </>
-                    ) : (
-                      <>
-                        <div className="rounded-xl border border-border/80 bg-muted/30 p-4.5 text-sm text-muted-foreground">
-                          <p className="font-semibold text-foreground mb-1">
-                            {t("accounts.oauthStep2Title")}
-                          </p>
-                          <p>{t("accounts.oauthStep2Desc")}</p>
-                        </div>
-                        {editOAuthSession && (
-                          <div className="rounded-xl border border-primary/30 bg-primary/5 p-4.5">
-                            <p className="text-xs font-semibold text-muted-foreground mb-2">
-                              {t("accounts.oauthAuthLinkLabel")}
-                            </p>
-                            <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-start">
-                              <a
-                                href={editOAuthSession.auth_url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                title={editOAuthSession.auth_url}
-                                className="inline-flex min-h-10 min-w-0 max-w-full flex-1 items-start gap-1.5 overflow-hidden rounded-lg border bg-background px-3 py-2 text-sm font-semibold text-primary hover:bg-muted/50"
-                              >
-                                <ExternalLink className="mt-0.5 size-3.5 shrink-0" />
-                                <span className="block min-w-0 flex-1 break-all leading-relaxed [overflow-wrap:anywhere]">
-                                  {editOAuthSession.auth_url}
-                                </span>
-                              </a>
-                              <Button
-                                type="button"
-                                variant="outline"
-                                onClick={() => void handleEditOAuthCopyLink()}
-                                className="w-full shrink-0 sm:w-auto"
-                              >
-                                <Copy className="size-4" />
-                                {t("common.copy")}
-                              </Button>
-                            </div>
-                          </div>
-                        )}
-                        <div>
-                          <label className="block mb-2 text-xs font-semibold text-muted-foreground">
-                            {t("accounts.oauthCallbackUrlLabel")}
-                          </label>
-                          <Input
-                            placeholder={t("accounts.oauthCallbackUrlPlaceholder")}
-                            value={editOAuthCallbackUrl}
-                            onChange={(event: ChangeEvent<HTMLInputElement>) =>
-                              setEditOAuthCallbackUrl(event.target.value)
-                            }
-                          />
-                          <p className="mt-1.5 text-xs text-muted-foreground">
-                            {t("accounts.oauthCallbackUrlHint")}
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => void handleEditOAuthRestart()}
-                          disabled={editOAuthGenerating}
-                          className="text-xs text-muted-foreground hover:text-foreground underline underline-offset-2"
-                        >
-                          {editOAuthGenerating
-                            ? t("accounts.oauthGenerating")
-                            : t("accounts.oauthRestart")}
-                        </button>
-                      </>
-                    )}
-                  </div>
+                        })} />
                 ) : (
                   <div className="space-y-6">
                     {/* 分组 1: 调度与并发加权 */}
@@ -11613,16 +11560,20 @@ export default function Accounts() {
                   className="h-full bg-primary rounded-full transition-all duration-300 ease-out"
                   style={{
                     width:
-                      importProgress.total > 0
-                        ? `${Math.round((importProgress.current / importProgress.total) * 100)}%`
-                        : "0%",
+                      importPreflight
+                        ? `${Math.round((importPreflight.current / importPreflight.total) * 100)}%`
+                        : importProgress.total > 0
+                          ? `${Math.round((importProgress.current / importProgress.total) * 100)}%`
+                          : "0%",
                   }}
                 />
               </div>
               <div className="text-center text-sm text-muted-foreground">
-                {importProgress.total > 0
-                  ? `${importProgress.current} / ${importProgress.total}  (${Math.round((importProgress.current / importProgress.total) * 100)}%)`
-                  : t("accounts.importPreparing")}
+                {importPreflight
+                  ? `${t("accounts.importPreparing")} ${importPreflight.current} / ${importPreflight.total}`
+                  : importProgress.total > 0
+                    ? `${importProgress.current} / ${importProgress.total}  (${Math.round((importProgress.current / importProgress.total) * 100)}%)`
+                    : t("accounts.importPreparing")}
               </div>
               <div className="grid grid-cols-4 gap-2 text-center">
                 <div className="rounded-xl bg-emerald-500/10 px-2 py-2">
@@ -12029,7 +11980,11 @@ function RecycleBinView({
       const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
       let exportedCount = data.length;
       if (format === "json") {
-        const blob = new Blob([JSON.stringify(data, null, 2)], {
+        // CPA 要求认证文件顶层是单个 JSON 对象：只导出一个账号时直接写对象，
+        // 多账号仍用数组（供备份/迁移）。
+        const payload =
+          data.length === 1 ? JSON.stringify(data[0], null, 2) : JSON.stringify(data, null, 2);
+        const blob = new Blob([payload], {
           type: "application/json",
         });
         downloadBlob(blob, `codex2api-recycle-${ts}-${data.length}.json`);
@@ -12606,37 +12561,6 @@ function formatJSONText(text: string) {
   }
 }
 
-async function copyTextToClipboard(text: string) {
-  if (window.isSecureContext && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return;
-    } catch {
-      // Fall back for browsers that block clipboard writes.
-    }
-  }
-
-  const textarea = document.createElement("textarea");
-  textarea.value = text;
-  textarea.setAttribute("readonly", "true");
-  textarea.style.position = "fixed";
-  textarea.style.top = "0";
-  textarea.style.left = "0";
-  textarea.style.width = "1px";
-  textarea.style.height = "1px";
-  textarea.style.opacity = "0";
-  textarea.style.pointerEvents = "none";
-  document.body.appendChild(textarea);
-  textarea.focus({ preventScroll: true });
-  textarea.select();
-  textarea.setSelectionRange(0, text.length);
-  const copied = document.execCommand("copy");
-  document.body.removeChild(textarea);
-  if (!copied) {
-    throw new Error("copy failed");
-  }
-}
-
 function filterExistingAPIKeyIDs(
   selected: number[],
   apiKeys: APIKeyRow[],
@@ -12958,26 +12882,6 @@ function getSchedulerPriority(account: AccountRow): number {
     : 0;
 }
 
-// UsingCreditsBadge 紧跟在限流徽章后面：账号显示仍是「限流」（用量窗口客观上确实打满了），
-// 这个积分徽章表示"正在用积分顶替限流，因此仍在参与调度"。
-// 后端 using_credits 已经算过全部前提（两个开关 + 当下确有余额 + 窗口真打满），
-// 这里只负责显示，不重算，避免两边判定漂移。
-function UsingCreditsBadge({ account }: { account: AccountRow }) {
-  const { t } = useTranslation();
-  if (!account.using_credits) return null;
-  // 纯图标：余额已经在邮箱下方的徽章里显示过，这里再写一遍是重复信息，
-  // 而且会把「限流 | 7d」和倒计时之间撑开。语义靠 title / aria-label 承载。
-  return (
-    <span
-      className="inline-flex size-5 shrink-0 items-center justify-center rounded-md border border-teal-500/30 bg-teal-500/10 text-teal-700 dark:text-teal-300"
-      title={t("accounts.usingCreditsBadgeTooltip")}
-      aria-label={t("accounts.usingCreditsBadge")}
-    >
-      <Coins className="size-3" />
-    </span>
-  );
-}
-
 function SchedulerPriorityBadge({ account }: { account: AccountRow }) {
   const { t } = useTranslation();
   const priority = getSchedulerPriority(account);
@@ -13039,10 +12943,6 @@ function isActiveAutoPauseWindowReached(
 
 // Plans that carry a rolling 5h usage window (mirrors Go isPremium5hPlan).
 // k12/edu are paid education workspaces with 5h limits (issue #307/#309).
-function isSparkUsagePlan(planType?: string): boolean {
-  return normalizePlanType(planType) === "pro";
-}
-
 function isPremiumUsagePlan(planType?: string): boolean {
   return [
     "plus",
@@ -13069,6 +12969,8 @@ function isRateLimitedAccount(account: AccountRow): boolean {
 function getAccountRateLimitWindow(
   account: AccountRow,
 ): RateLimitWindow | null {
+  const pause = getAccountQuotaPausePresentation(account);
+  if (pause) return pause.window;
   const status = (account.status || "").toLowerCase();
   const reason = (account.cooldown_reason || "").toLowerCase();
   const explicitlyRateLimited =
@@ -13929,8 +13831,8 @@ function AccountMobileCard({
           <div className="account-state-overlay__scrim absolute inset-0" />
         </div>
       )}
-      <header className="codex-account-card__header">
-        <div className="codex-account-card__identity">
+      <AccountCardHeader
+        identity={<>
           <button
             type="button"
             className="codex-account-card__avatar"
@@ -13994,8 +13896,8 @@ function AccountMobileCard({
               aria-label={fullName}
             />
           </label>
-        </div>
-        <div className="codex-account-card__topline">
+        </>}
+        topline={<>
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             {showColumn("plan") && (
               <PlanBadge
@@ -14045,17 +13947,7 @@ function AccountMobileCard({
                 </>
               )}
               <DaybreakBadge models={account.daybreak_models} />
-              {isFullCard && resetCredits > 0 && (
-                <button
-                  type="button"
-                  onClick={onUsage}
-                  className="codex-account-card__flag codex-account-card__flag--clickable"
-                  title={t("accounts.resetCreditsBadge", { count: resetCredits })}
-                >
-                  <RotateCcw className="size-3" />
-                  {resetCredits}
-                </button>
-              )}
+              {isFullCard && <AccountResetCreditBadge count={resetCredits} onClick={onUsage} />}
               {isFullCard && creditBalance !== null && (
                 <button
                   type="button"
@@ -14090,8 +13982,8 @@ function AccountMobileCard({
               <AccountConcurrencyBadge account={account} />
             </div>
           ) : null}
-        </div>
-      </header>
+        </>}
+      />
 
       <div className="codex-account-card__notices">
         {overlayKind === "overload" && (
@@ -14120,74 +14012,57 @@ function AccountMobileCard({
         )}
       </div>
 
-      {(showUsage || showMetrics) && (
-        <div className="codex-account-card__body">
-          {showUsage && (
-            <section className="codex-account-card__usage" aria-label={t("accounts.cardUsageTitle")}>
-              <div className="codex-account-card__section-title">
-                <span className="inline-flex items-center gap-1.5 font-medium">
-                  <Gauge className="size-3.5 text-primary/80" />
-                  {t("accounts.cardUsageTitle")}
+      <AccountCardBody
+        usageAction={
+          <AccountCardDetailLink onClick={onUsage} title={t("accounts.usageDetail")} />
+        }
+        usage={showUsage && (
+          <>
+            <UsageCell account={account} wide onRefreshed={onUsageRefreshed} />
+            <div
+              className="codex-account-card__health"
+              title={t("accounts.healthSummary", {
+                health: formatHealthTier(account.health_tier, t),
+                score: Math.round(getDispatchScore(account)),
+                concurrency: account.dynamic_concurrency_limit ?? "-",
+              })}
+            >
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-muted-foreground">
+                <span>{t("accounts.healthBarLabel")}</span>
+                <span className="codex-account-card__health-tier" data-health={account.health_tier}>
+                  {formatHealthTier(account.health_tier, t)}
                 </span>
-                <button
-                  type="button"
-                  className="codex-account-card__usage-link"
-                  onClick={onUsage}
-                  title={t("accounts.usageDetail")}
-                >
-                  {t("accounts.cardDetails")}
-                  <ExternalLink className="size-3" />
-                </button>
               </div>
-              <UsageCell account={account} wide onRefreshed={onUsageRefreshed} />
-              <div
-                className="codex-account-card__health"
-                title={t("accounts.healthSummary", {
-                  health: formatHealthTier(account.health_tier, t),
-                  score: Math.round(getDispatchScore(account)),
-                  concurrency: account.dynamic_concurrency_limit ?? "-",
-                })}
-              >
-                <div className="mb-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-muted-foreground">
-                  <span>{t("accounts.healthBarLabel")}</span>
-                  <span className="codex-account-card__health-tier" data-health={account.health_tier}>
-                    {formatHealthTier(account.health_tier, t)}
-                  </span>
-                </div>
-                <AccountHealthBar buckets={healthBuckets} />
-                <AccountIntelligenceBar bar={intelligenceBar} accountID={account.id} accountName={account.email || account.name} error={intelligenceError} />
-              </div>
-            </section>
-          )}
-
-          {showMetrics && (
-            <div className="codex-account-card__metrics-slot">
-              <div className="codex-account-card__metrics">
-                {showColumn("requests") && (
-                  <AccountCardMetric
-                    label={t("accounts.requests")}
-                    icon={<Activity className="size-3.5 text-muted-foreground/90" />}
-                  >
-                    <RequestCountPills account={account} compact variant="card" />
-                  </AccountCardMetric>
-                )}
-                {showColumn("billed") && (
-                  <AccountCardMetric
-                    label={t("accounts.billed")}
-                    icon={<Wallet className="size-3.5 text-muted-foreground/90" />}
-                  >
-                    <BilledCell
-                      account={account}
-                      channelMonitorBilling={channelMonitorBilling}
-                      onOpenOfficial={onOpenOfficialUsage}
-                    />
-                  </AccountCardMetric>
-                )}
-              </div>
+              <AccountHealthBar buckets={healthBuckets} />
+              <AccountIntelligenceBar bar={intelligenceBar} accountID={account.id} accountName={account.email || account.name} error={intelligenceError} />
             </div>
-          )}
-        </div>
-      )}
+          </>
+        )}
+        metrics={showMetrics && (
+          <>
+            {showColumn("requests") && (
+              <AccountCardMetric
+                label={t("accounts.requests")}
+                icon={<Activity className="size-3.5 text-muted-foreground/90" />}
+              >
+                <RequestCountPills account={account} compact variant="card" />
+              </AccountCardMetric>
+            )}
+            {showColumn("billed") && (
+              <AccountCardMetric
+                label={t("accounts.billed")}
+                icon={<Wallet className="size-3.5 text-muted-foreground/90" />}
+              >
+                <BilledCell
+                  account={account}
+                  channelMonitorBilling={channelMonitorBilling}
+                  onOpenOfficial={onOpenOfficialUsage}
+                />
+              </AccountCardMetric>
+            )}
+          </>
+        )}
+      />
 
       {showMetadata && (
         <div className="codex-account-card__metadata">
@@ -14217,45 +14092,13 @@ function AccountMobileCard({
       {(showColumn("updatedAt") || showColumn("importTime")) && (
         <dl className="codex-account-card__timestamps">
           {showColumn("updatedAt") && (
-            <div>
-              <dt>
-                <RefreshCw className="size-3 text-muted-foreground/75" />
-                <span>{t("accounts.updatedAt")}</span>
-              </dt>
-              <dd>
-                <time dateTime={account.updated_at} title={formatBeijingTime(account.updated_at)}>
-                  {formatRelativeTime(account.updated_at)}
-                </time>
-              </dd>
-            </div>
+            <AccountCardTimestamp icon={<RefreshCw className="size-3 text-muted-foreground/75" />} label={t("accounts.updatedAt")} value={account.updated_at} />
           )}
           {showColumn("updatedAt") && lazyMode && (
-            <div>
-              <dt>
-                <Clock className="size-3 text-muted-foreground/75" />
-                <span>{t("accounts.usageUpdatedAtShort")}</span>
-              </dt>
-              <dd>
-                {account.codex_usage_updated_at ? (
-                  <time dateTime={account.codex_usage_updated_at} title={formatBeijingTime(account.codex_usage_updated_at)}>
-                    {formatRelativeTime(account.codex_usage_updated_at)}
-                  </time>
-                ) : t("accounts.noUsageUpdatedAt")}
-              </dd>
-            </div>
+            <AccountCardTimestamp icon={<Clock className="size-3 text-muted-foreground/75" />} label={t("accounts.usageUpdatedAtShort")} value={account.codex_usage_updated_at} fallback={t("accounts.noUsageUpdatedAt")} />
           )}
           {showColumn("importTime") && (
-            <div>
-              <dt>
-                <FolderOpen className="size-3 text-muted-foreground/75" />
-                <span>{t("accounts.importTime")}</span>
-              </dt>
-              <dd>
-                <time dateTime={account.created_at} title={formatBeijingTime(account.created_at)}>
-                  {formatBeijingTime(account.created_at).slice(0, 10)}
-                </time>
-              </dd>
-            </div>
+            <AccountCardTimestamp icon={<FolderOpen className="size-3 text-muted-foreground/75" />} label={t("accounts.importTime")} value={account.created_at} dateOnly />
           )}
         </dl>
       )}
@@ -14298,26 +14141,6 @@ function AccountMobileCard({
         />
       </footer>
     </AccountCardSurface>
-  );
-}
-
-function AccountCardMetric({
-  label,
-  icon,
-  children,
-}: {
-  label: string;
-  icon: ReactNode;
-  children: ReactNode;
-}) {
-  return (
-    <div className="codex-account-card__metric">
-      <div className="codex-account-card__metric-label">
-        {icon}
-        <span>{label}</span>
-      </div>
-      <div className="codex-account-card__metric-value">{children}</div>
-    </div>
   );
 }
 
@@ -15057,6 +14880,8 @@ function formatOfficialUSD(value: number): string {
 function getAccountStatusCountdownUntil(
   account: AccountRow,
 ): string | undefined {
+  const pause = getAccountQuotaPausePresentation(account);
+  if (pause) return pause.resetAt;
   const status = account.status;
   const rateLimited =
     status === "rate_limited" ||
@@ -15094,23 +14919,6 @@ function AccountStatusCountdown({ account }: { account: AccountRow }) {
   const until = getAccountStatusCountdownUntil(account);
   if (!until) return null;
   return <CooldownTimer until={until} />;
-}
-
-// 冷却倒计时组件
-function CooldownTimer({ until }: { until: string }) {
-  const remaining = useCountdownRemaining(until);
-  const title = formatBeijingTime(until);
-
-  if (!remaining) return null;
-  return (
-    <span
-      className="inline-flex h-6 min-w-[112px] shrink-0 items-center justify-center gap-1.5 rounded-full bg-amber-50 px-2 text-[11px] font-mono leading-none tabular-nums text-amber-700 ring-1 ring-inset ring-amber-200/70 dark:bg-amber-950/40 dark:text-amber-300 dark:ring-amber-400/20"
-      title={title}
-    >
-      <Hourglass className="size-3 shrink-0" aria-hidden="true" />
-      {remaining}
-    </span>
-  );
 }
 
 // 自助提交待审核面板:列出 enabled=false 且带 self-service 标签的账号,

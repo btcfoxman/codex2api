@@ -524,9 +524,11 @@ func (h *Handler) applyUpstreamChannelFilterWithGate(c *gin.Context, effectiveMo
 		return combine(claudeChannelAccountFilterWithGate(effectiveModel, gate))
 	case database.UpstreamChannelKiro:
 		return combine(kiroChannelAccountFilterWithGate(effectiveModel, gate))
+	case database.UpstreamChannelOpenCode:
+		return combine(openCodeChannelAccountFilterWithGate(effectiveModel, gate))
 	case database.UpstreamChannelCodex:
 		return func(account *auth.Account) bool {
-			if account == nil || account.IsGrokAPI() || account.IsAntigravityAPI() || account.IsClaudeOAuth() || account.IsKiro() {
+			if account == nil || account.IsGrokAPI() || account.IsAntigravityAPI() || account.IsClaudeOAuth() || account.IsKiro() || account.IsOpenCode() {
 				return false
 			}
 			return filter == nil || filter(account)
@@ -615,9 +617,9 @@ func accountFilterForResponsesModelWithGate(originalModel string, effectiveModel
 func accountFilterForCompactResponsesModelWithOriginal(originalModel string, effectiveModel string, allowCodexAccounts bool) auth.AccountFilter {
 	inner := accountFilterForInlineCompactionModelWithOriginal(originalModel, effectiveModel, allowCodexAccounts)
 	return func(account *auth.Account) bool {
-		// The dedicated compact executor has no Grok or Kiro adapter. Inline compaction
+		// The dedicated compact executor has no Grok, Kiro, or OpenCode adapter. Inline compaction
 		// on ordinary Responses has a separate provider capability boundary.
-		return account != nil && !account.IsGrokAPI() && !account.IsKiro() && inner(account)
+		return account != nil && !account.IsGrokAPI() && !account.IsKiro() && !account.IsOpenCode() && inner(account)
 	}
 }
 
@@ -699,6 +701,9 @@ func relayAccountSupportsModel(account *auth.Account, model string) bool {
 	if account.IsKiro() {
 		return kiroAccountSupportsModel(account, model)
 	}
+	if account.IsOpenCode() {
+		return openCodeAccountSupportsModel(account, model)
+	}
 	if account.IsAntigravityAPI() {
 		if !account.AntigravityDispatchEnabled() {
 			return false
@@ -761,8 +766,11 @@ func (h *Handler) modelSupportedByAccountMapping(model string) bool {
 			}
 			continue
 		}
-		// Kiro 账号直接服务自己目录里的模型（含 claude-*），不需要先配映射。
+		// Kiro / OpenCode 账号直接服务自己目录里的模型，不需要先配映射。
 		if account.IsKiro() && kiroAccountSupportsModel(account, model) {
+			return true
+		}
+		if account.IsOpenCode() && openCodeAccountSupportsModel(account, model) {
 			return true
 		}
 		mappedModel, ok := resolveAccountModelMapping(account, model)
@@ -1717,6 +1725,8 @@ func (h *Handler) logUsage(input *database.UsageLogInput) {
 					input.Channel = database.UpstreamChannelClaude
 				case acc.IsKiro():
 					input.Channel = database.UpstreamChannelKiro
+				case acc.IsOpenCode():
+					input.Channel = database.UpstreamChannelOpenCode
 				}
 			}
 		}
@@ -1787,6 +1797,7 @@ func (h *Handler) logUsageForRequest(c *gin.Context, input *database.UsageLogInp
 	populateCompactUsageMetaFromRequest(c, input)
 	populateUltraUsageMetaFromRequest(c, input)
 	markCyberPolicyUsageKind(input)
+	appendPromptRequestTraceUsage(c, input)
 	input = database.SnapshotUsageLogBilling(input)
 	if deferImageUsage(c, h, input) {
 		return
@@ -3384,60 +3395,61 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	v1 := r.Group("/v1")
 	v1.Use(auth)
 	v1.POST("/prompt-filter/newapi/verify", h.VerifyNewAPIPolicyHandshake)
-	v1.POST("/chat/completions", h.ChatCompletions)
-	v1.POST("/responses", h.Responses)
+	v1.POST("/codex/task-replays", h.recordPromptTaskClient)
+	v1.POST("/chat/completions", h.RecordModelRequest, h.ChatCompletions)
+	v1.POST("/responses", h.RecordModelRequest, h.Responses)
 	v1.GET("/responses", h.ResponsesWebSocket)
 	v1.GET("/realtime", h.RealtimeWebSocket)
-	v1.POST("/responses/compact", h.ResponsesCompact)
-	v1.POST("/images/generations", h.ImagesGenerations)
-	v1.POST("/images/edits", h.ImagesEdits)
+	v1.POST("/responses/compact", h.RecordModelRequest, h.ResponsesCompact)
+	v1.POST("/images/generations", h.RecordModelRequest, h.ImagesGenerations)
+	v1.POST("/images/edits", h.RecordModelRequest, h.ImagesEdits)
 	// Grok 生视频:异步任务创建 + 客户端轮询 + 产物代理下载
-	v1.POST("/videos/generations", h.VideosGenerations)
-	v1.POST("/videos/edits", h.VideosEdits)
-	v1.POST("/videos/extensions", h.VideosExtensions)
+	v1.POST("/videos/generations", h.RecordModelRequest, h.VideosGenerations)
+	v1.POST("/videos/edits", h.RecordModelRequest, h.VideosEdits)
+	v1.POST("/videos/extensions", h.RecordModelRequest, h.VideosExtensions)
 	v1.GET("/videos/:request_id", h.VideosStatus)
 	v1.GET("/videos/:request_id/content", h.VideosContent)
-	v1.POST("/messages", h.Messages)
-	v1.POST("/messages/count_tokens", h.CountTokens)
-	v1.POST("/responses/input_tokens", h.ResponsesInputTokens)
+	v1.POST("/messages", h.RecordModelRequest, h.Messages)
+	v1.POST("/messages/count_tokens", h.RecordModelRequest, h.CountTokens)
+	v1.POST("/responses/input_tokens", h.RecordModelRequest, h.ResponsesInputTokens)
 	// Codex CLI / Codex App 从 /models?client_version=... 刷新模型选单，期望
 	// manifest 格式；client_version 是 Codex 客户端的天然指纹，普通 OpenAI
 	// 客户端不携带，其余请求保持 OpenAI 格式列表不变。
 	v1.GET("/models", h.listModelsOrManifest)
 	// Codex CLI web_search = "live" 的 standalone 联网搜索端点 (issue #359)
-	v1.POST("/alpha/search", h.CodexAlphaSearchHandler)
-	v1.POST("/live", h.LiveCreate)
+	v1.POST("/alpha/search", h.RecordModelRequest, h.CodexAlphaSearchHandler)
+	v1.POST("/live", h.RecordModelRequest, h.LiveCreate)
 	v1.GET("/live/:call_id", h.LiveSideband)
 
 	// 无前缀路由（兼容 base_url 已包含 /v1 的客户端）
-	r.POST("/chat/completions", auth, h.ChatCompletions)
-	r.POST("/responses", auth, h.Responses)
+	r.POST("/chat/completions", auth, h.RecordModelRequest, h.ChatCompletions)
+	r.POST("/responses", auth, h.RecordModelRequest, h.Responses)
 	r.GET("/responses", auth, h.ResponsesWebSocket)
 	r.GET("/realtime", auth, h.RealtimeWebSocket)
-	r.POST("/responses/compact", auth, h.ResponsesCompact)
-	r.POST("/images/generations", auth, h.ImagesGenerations)
-	r.POST("/images/edits", auth, h.ImagesEdits)
-	r.POST("/videos/generations", auth, h.VideosGenerations)
-	r.POST("/videos/edits", auth, h.VideosEdits)
-	r.POST("/videos/extensions", auth, h.VideosExtensions)
+	r.POST("/responses/compact", auth, h.RecordModelRequest, h.ResponsesCompact)
+	r.POST("/images/generations", auth, h.RecordModelRequest, h.ImagesGenerations)
+	r.POST("/images/edits", auth, h.RecordModelRequest, h.ImagesEdits)
+	r.POST("/videos/generations", auth, h.RecordModelRequest, h.VideosGenerations)
+	r.POST("/videos/edits", auth, h.RecordModelRequest, h.VideosEdits)
+	r.POST("/videos/extensions", auth, h.RecordModelRequest, h.VideosExtensions)
 	r.GET("/videos/:request_id", auth, h.VideosStatus)
 	r.GET("/videos/:request_id/content", auth, h.VideosContent)
-	r.POST("/messages", auth, h.Messages)
-	r.POST("/messages/count_tokens", auth, h.CountTokens)
-	r.POST("/responses/input_tokens", auth, h.ResponsesInputTokens)
+	r.POST("/messages", auth, h.RecordModelRequest, h.Messages)
+	r.POST("/messages/count_tokens", auth, h.RecordModelRequest, h.CountTokens)
+	r.POST("/responses/input_tokens", auth, h.RecordModelRequest, h.ResponsesInputTokens)
 	r.GET("/models", auth, h.listModelsOrManifest)
-	r.POST("/alpha/search", auth, h.CodexAlphaSearchHandler)
-	r.POST("/live", auth, h.LiveCreate)
+	r.POST("/alpha/search", auth, h.RecordModelRequest, h.CodexAlphaSearchHandler)
+	r.POST("/live", auth, h.RecordModelRequest, h.LiveCreate)
 	r.GET("/live/:call_id", auth, h.LiveSideband)
 
 	codexDirect := r.Group("/backend-api/codex")
 	codexDirect.Use(auth)
-	codexDirect.POST("/responses", h.Responses)
+	codexDirect.POST("/responses", h.RecordModelRequest, h.Responses)
 	codexDirect.GET("/responses", h.ResponsesWebSocket)
 	codexDirect.GET("/models", h.CodexModelsManifestHandler)
-	codexDirect.POST("/alpha/search", h.CodexAlphaSearchHandler)
-	codexDirect.POST("/realtime/calls", h.LiveCreate)
-	codexDirect.POST("/responses/*subpath", func(c *gin.Context) {
+	codexDirect.POST("/alpha/search", h.RecordModelRequest, h.CodexAlphaSearchHandler)
+	codexDirect.POST("/realtime/calls", h.RecordModelRequest, h.LiveCreate)
+	codexDirect.POST("/responses/*subpath", h.RecordModelRequest, func(c *gin.Context) {
 		subpath := strings.TrimSpace(c.Param("subpath"))
 		if subpath == "/compact" || strings.HasPrefix(subpath, "/compact/") {
 			h.ResponsesCompact(c)
@@ -3452,7 +3464,7 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	v1beta.Use(auth)
 	v1beta.GET("/models", h.GeminiListModels)
 	v1beta.GET("/models/*action", h.GeminiGetModel)
-	v1beta.POST("/models/*action", h.GeminiModelsAction)
+	v1beta.POST("/models/*action", h.RecordModelRequest, h.GeminiModelsAction)
 }
 
 // APIKeyAuthMiddleware exposes the standard /v1 API key authentication middleware
@@ -3701,7 +3713,7 @@ func isRetryableStatus(code int) bool {
 
 func shouldRetryHTTPStatus(statusCode int, body []byte, generalRetries *int, rateLimitRetries *int, maxGeneralRetries, maxRateLimitRetries int, policies ...database.ContinuousRetryPolicy) bool {
 	policy := continuousRetryPolicyForCall(policies)
-	if isExplicitUpstreamCyberPolicy(body) {
+	if isExplicitUpstreamCyberPolicy(body) || isInvalidInputImagePayload(body) {
 		return false
 	}
 	if isExplicitUpstreamSafetyPolicy(body) && !policy.CatchesAllUpstreamFailures() {
@@ -3754,7 +3766,7 @@ func shouldRetryRequestError(err error, generalRetries *int, maxGeneralRetries i
 // ErrUpstream(0, ..., cause) for failures from http.Client.Do; those remain
 // retryable even though a status-less Error cannot set Retryable by status.
 func isRetryableRequestError(err error) bool {
-	if err == nil {
+	if err == nil || isInvalidInputImageRequestError(err) {
 		return false
 	}
 	if errors.Is(err, context.Canceled) {
@@ -8265,9 +8277,8 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 					}
 					finishReasonOverride = responsesIncompleteFinishReason(eventType,
 						parsed.Get("response.incomplete_details.reason").String())
-					// 从 response.output 提取 function_call 项。普通 function 的
-					// arguments 若被截断，整次上游响应按协议错误处理，不能把坏调用
-					// 返回并在下一轮继续污染历史。
+					// 已完成的调用必须含有效 JSON。长度截断时保留未写完的参数，
+					// 让客户端结合 finish_reason=length 识别这次截断。
 					var toolErr error
 					toolCalls, toolErr = ExtractToolCallsFromOutputValidated(restoreMissingResponseOutputsInEvent(data, outputCollector.Items()))
 					if toolErr != nil {
@@ -9098,6 +9109,9 @@ func (h *Handler) applyCooldownForModel(account *auth.Account, statusCode int, b
 	if account.IsKiro() {
 		return applyKiroCooldown(h.store, account, statusCode, body, model)
 	}
+	if account.IsOpenCode() {
+		return applyOpenCodeCooldown(h.store, account, statusCode, body, resp, model)
+	}
 	// Antigravity 401 is recovered by RefreshAntigravityAccount. Do not apply
 	// Codex subscription/payment semantics. 429/503 carry Google's structured
 	// quota status instead, which sizes the per-(account, model) cooldown from
@@ -9835,6 +9849,9 @@ func (h *Handler) supportedModelIDs(ctx context.Context) []string {
 			}
 			if account.IsKiro() {
 				declared = KiroAccountModelIDs(account)
+			}
+			if account.IsOpenCode() {
+				declared = OpenCodeAccountModelIDs(account)
 			}
 			// 未声明 models 白名单的 Grok 账号：补默认 Grok 模型集，让 grok-4.5 等
 			// 出现在 /v1/models（否则下游客户端拉不到可用的 Grok 模型名）。
